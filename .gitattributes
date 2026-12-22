@@ -1,0 +1,7 @@
+* text=auto
+*.bat -text whitespace=cr-at-eol
+*.cmd -text whitespace=cr-at-eol
+*.vbs -text whitespace=cr-at-eol
+*.ps1 text eol=crlf
+*.py text eol=lf
+*.yml text eol=lf

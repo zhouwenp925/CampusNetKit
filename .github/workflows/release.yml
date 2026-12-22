@@ -1,0 +1,70 @@
+name: Windows Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Check version and configure default repository
+        shell: pwsh
+        run: |
+          @'
+          import os
+          from pathlib import Path
+          from core import version as v
+          v.compare_versions(v.APP_VERSION,v.APP_VERSION)
+          tag = "v"+v.APP_VERSION
+          if os.environ["GITHUB_REF_TYPE"]=="tag" and tag!=os.environ["GITHUB_REF_NAME"]:
+              raise SystemExit("Tag must match APP_VERSION: "+tag)
+          with open(os.environ["GITHUB_ENV"],"a") as f:
+              print("RELEASE_TAG="+tag,file=f)
+          if v.GITHUB_REPO.startswith("YOUR_GITHUB_USERNAME/"):
+              p=Path("core/version.py")
+              p.write_text(p.read_text("utf-8").replace(v.GITHUB_REPO,os.environ["GITHUB_REPOSITORY"]),"utf-8")
+          '@ | python -
+      - run: python -m pip install "pyinstaller>=6.9,<7"
+      - run: python selftest.py
+      - run: python build_exe.py
+      - name: Verify version and checksum
+        shell: pwsh
+        run: |
+          @'
+          import hashlib, os, pathlib, subprocess
+          p=pathlib.Path("dist/CampusNetKit.exe")
+          result=subprocess.check_output([str(p),"--version"],timeout=45,text=True,encoding="utf-8")
+          assert result.strip()=="CampusNetKit "+os.environ["RELEASE_TAG"],result
+          assert p.with_name("SHA256SUMS.txt").read_text().strip()==hashlib.sha256(p.read_bytes()).hexdigest()+"  "+p.name
+          '@ | python -
+      - name: Publish assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $PSNativeCommandUseErrorActionPreference = $false
+          $assets = @('dist/CampusNetKit.exe','dist/SHA256SUMS.txt')
+          gh release view $tag --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            $flags = @('--target',$env:GITHUB_SHA,'--generate-notes','--title',"CampusNetKit $tag")
+            $notes = ".github/releases/$tag.md"
+            if (Test-Path -LiteralPath $notes) { $flags += @('--notes-file',$notes) }
+            if ($tag -match '^v\d+\.\d+\.\d+-') { $flags += '--prerelease' }
+            gh release create $tag @assets @flags
+          }

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+data/
+*.part
+*.state
+*.cnk.lock
+.build-env/
+build/
+dist/
+.venv/
+*.exe.old

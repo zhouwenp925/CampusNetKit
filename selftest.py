@@ -768,6 +768,127 @@ class Watch(unittest.TestCase):
 
 
 
+class ReleaseSafety(unittest.TestCase):
+    def test_source_inventory(self):
+        import ast
+        import re
+        # Assemble legacy identifiers here so the test itself is scanned unchanged.
+        removed = "".join(("cu", "t"))
+        banned = [("net" + removed), removed + "_state.json", "".join(("sca","py")), "".join(("np","cap")),
+                  "".join(("投","毒")), "".join(("key=","clear"))]
+        pattern = re.compile(r"\b"+removed+r"\b|" + "|".join(map(re.escape,banned)), re.I)
+        self.assertNotRegex(cli.parser().format_help(), pattern)
+        for directory, dirs, files in os.walk(ROOT):
+            dirs[:] = [d for d in dirs if d not in {
+                ".git", ".venv", ".build-env", "build", "data", "__pycache__", "venv"}]
+            for filename in files:
+                path = Path(directory)/filename
+                if path.suffix.lower() not in {
+                        ".py",".ps1",".cmd",".bat",".vbs",".spec",".md",".yml",".yaml",".json",".txt"}:
+                    continue
+                raw = path.read_bytes()
+                src = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
+                self.assertNotRegex(filename, pattern)
+                self.assertIsNone(pattern.search(src), str(path))
+                if path.suffix == ".py" and hasattr(sys, "stdlib_module_names") and path.name != "build_exe.py":
+                    local = {"core","gui_app","campus_netkit","build_exe","weaklink"}
+                    for node in ast.walk(ast.parse(src)):
+                        if isinstance(node, ast.Import):
+                            names = [alias.name for alias in node.names]
+                        elif isinstance(node, ast.ImportFrom) and not node.level:
+                            names = [node.module]
+                        else:
+                            continue
+                        for name in names:
+                            self.assertIn(name.split(".")[0], sys.stdlib_module_names | local, str(path))
+
+    def test_experiment_options_and_calm(self):
+        from core import cc_boost
+        self.assertEqual(set(cc_boost.CHOICES), {"CTCP", "CUBIC"})
+        with self.assertRaises(ValueError):
+            cc_boost.apply("dctcp")
+        with patch.object(cli.bridge, "call", return_value={"message":"ok"}) as ps, \
+                patch.object(net_env, "active", side_effect=AssertionError("restore must not require a scan")):
+            for arg, op in (("--calm","apply"),("--restore-calm","restore")):
+                self.assertEqual(cli.execute(cli.parser().parse_args(["ap",arg])), "ok")
+                ps.assert_called_with("calm", op=op)
+        self.assertIn("无线", smart._describe(["dc"], {"net":{"medium":"Wi-Fi"}}))
+
+    def test_cc_baseline_cli_and_failure_log(self):
+        from core import cc_boost
+        # Test the Python/UAC boundary. Windows also runs real PS transactions
+        # with in-memory setters in scripts/test_tune.ps1.
+        memory = {"current":"NEWRENO"}
+        def bridge(action, admin, op, **kwargs):
+            self.assertEqual((action,admin), ("cc",True))
+            old = memory["current"]
+            if op == "set":
+                memory.setdefault("baseline",old)
+                memory["current"] = kwargs["provider"]
+            else:
+                memory["current"] = memory.pop("baseline",old)
+            return dict(message="ok",before=old,after=memory["current"],result="changed")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(log,"ROOT",Path(tmp)), \
+                patch.object(cli.bridge,"call",side_effect=bridge) as call:
+            for arg in ("--set ctcp","--set CUBIC","--restore","--restore"):
+                cli.execute(cli.parser().parse_args(["cc"]+arg.split()))
+            self.assertEqual(memory, {"current":"NEWRENO"})
+            call.side_effect = RuntimeError("private detail")
+            with self.assertRaisesRegex(RuntimeError,"private detail"):
+                cc_boost.restore()
+            raw = (Path(tmp)/"experiments.jsonl").read_text("utf-8")
+            self.assertNotIn("private detail",raw)
+            rows = [json.loads(line) for line in raw.splitlines()]
+            self.assertEqual([r["after"] for r in rows], ["CTCP","CUBIC","NEWRENO","NEWRENO",None])
+            self.assertEqual(rows[-1]["result"],"failed")
+
+    def test_qos_ownership_log(self):
+        from core import qos_boost
+        before = {"present":False}
+        after = {"present":True,"dscp":46,"priority":6,"name":"private detail"}
+        responses = [dict(before=a,after=b,result=r,message="ok") for a,b,r in (
+            (after,after,"conflict"),(before,after,"created"),(after,before,"removed"),
+            (before,before,"unchanged"))]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(log,"ROOT",Path(tmp)), \
+                patch.object(cli.bridge,"call",side_effect=responses) as ps:
+            with self.assertRaises(RuntimeError):
+                qos_boost.apply()
+            for op in ("apply","remove","remove"):
+                getattr(qos_boost,op)()
+                ps.assert_called_with("qos",admin=True,op=op)
+            raw = (Path(tmp)/"experiments.jsonl").read_text("utf-8")
+            self.assertNotIn("private detail",raw)
+            rows = [json.loads(line) for line in raw.splitlines()]
+            self.assertEqual([r["after"]["present"] for r in rows], [True,True,False,False])
+            self.assertEqual(rows[1]["after"]["dscp"],46)
+
+    def test_windowed_result(self):
+        import ctypes
+        with patch.object(paths,"is_frozen",return_value=True), patch.object(paths.os,"name","nt"), \
+                patch.object(ctypes,"windll",create=True) as api, patch.object(sys,"stdout",None), \
+                patch.object(sys,"stderr",None):
+            self.assertTrue(paths.notify_cli("cc","ok"))
+            self.assertTrue(paths.notify_cli("qos","UAC error",True))
+            self.assertEqual(api.user32.MessageBoxW.call_count,2)
+
+    @unittest.skipUnless(os.name=="nt","Windows Tk")
+    def test_advanced_tools(self):
+        import gui_app
+        if gui_app.tk is None:
+            self.skipTest("Tk unavailable")
+        root = gui_app.tk.Tk()
+        try:
+            with patch.object(cli.bridge,"snapshots",return_value=[]):
+                app = gui_app.Desktop(root,autostart=False)
+                root.withdraw()
+                app.tools_window()
+                app.tools.withdraw()
+                root.update_idletasks()
+                self.assertTrue(app.tools.winfo_exists())
+        finally:
+            root.destroy()
+
+
 class Distribution(unittest.TestCase):
     def test_semver(self):
         cmp = version.compare_versions

@@ -61,3 +61,16 @@ def attach_streams():
             setattr(sys,name,stream)
         except OSError:
             setattr(sys,name,open(os.devnull, "r" if reading else "w"))
+
+
+def notify_cli(command, message, error=False):
+    """A windowed EXE may have neither an attached console nor redirected handles."""
+    if command not in ("qos", "cc", "ap") or not is_frozen() or os.name != "nt":
+        return False
+    stream = sys.stderr if error else sys.stdout
+    if stream is not None and getattr(stream, "name", None) != os.devnull:
+        return False
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(None, str(message), "CampusNetKit · " + command,
+                                    0x10 if error else 0x40)
+    return True

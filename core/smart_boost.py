@@ -169,7 +169,7 @@ def _describe(kinds, info):
     items = []
     if "user" in kinds:
         items.append("已关闭失效的本机代理")
-    if set(kinds).intersection(("nic", "power", "ac")):
+    if set(kinds).intersection(("nic", "power", "ac", "dc")):
         items.append("已优化有线网卡" if info["net"]["medium"] == "Ethernet" else "已优化无线连接")
     if "tcp" in kinds:
         items.append("已调整连接重试时间")

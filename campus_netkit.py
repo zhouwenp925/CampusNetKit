@@ -8,7 +8,8 @@ import time
 
 from core import dns_boost, fetcher, launcher, net_env, portal_guard, smart_boost, probe, proxy_fix
 from core import tune_bridge as bridge
-from core import continuous_boost, telemetry, wifi_scan
+from core import continuous_boost, telemetry, wifi_scan, wifi_pin
+from core import qos_boost, cc_boost
 from core import runtime_paths
 from core.version import APP_NAME, APP_VERSION
 
@@ -48,6 +49,27 @@ def parser():
             s.add_argument("--preset", choices=["stable", "balanced", "game"], default="stable")
             s.add_argument("--apply", action="store_true")
             s.add_argument("--accept-game-risk", action="store_true")
+    s = sub.add_parser("ap", help="按 BSSID 锁定更空闲的同名 AP，避开拥挤接入点")
+    mode = s.add_mutually_exclusive_group()
+    mode.add_argument("--list", action="store_true", help="列出同名 SSID 的可见 AP 并排序（默认）")
+    mode.add_argument("--bench", action="store_true", help="逐个试连并测网关延迟，锁定最佳 AP")
+    mode.add_argument("--bssid", help="锁定到指定 BSSID，如 02:00:00:00:00:01")
+    mode.add_argument("--watch", action="store_true", help="守护：网关连续劣化时自动换到最佳 AP")
+    s.add_argument("--interval", type=int, default=20, help="守护采样间隔（秒）")
+    s.add_argument("--cycles", type=int, default=None, help="守护轮数，缺省无限")
+    s.add_argument("--count", type=int, default=8, help="每个 AP 的网关探测包数")
+    s.add_argument("--top", type=int, default=4, help="只试连排名前 N 个候选 AP")
+    s.add_argument("--min-dbm", type=int, default=-78, help="候选 AP 的最低信号")
+    mode.add_argument("--calm", action="store_true", help="防自动跳网，保留当前 Wi-Fi")
+    mode.add_argument("--restore-calm", action="store_true", help="恢复本次改为手动的 Wi-Fi 配置")
+    s = sub.add_parser("qos", help="试验性：本机上行 QoS 标记，调度效果取决于驱动与网络策略")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--apply", action="store_true", help="创建 CampusNetKit-WMM 策略（需要管理员）")
+    g.add_argument("--remove", action="store_true", help="删除本工具创建的 QoS 策略（需要管理员）")
+    s = sub.add_parser("cc", help="试验性：切换 Internet 模板 TCP 拥塞控制")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--set", type=str.lower, choices=[c.lower() for c in cc_boost.CHOICES], help="设置 Internet 模板算法")
+    g.add_argument("--restore", action="store_true", help="恢复切换前保存的算法")
     s = sub.add_parser("dns", help="DNS 排行、应用或还原 DHCP")
     g = s.add_mutually_exclusive_group()
     g.add_argument("--apply", action="store_true")
@@ -72,9 +94,92 @@ def parser():
     return p
 
 
+def ap_table(rows, current):
+    out = ["%-2s %-18s %-9s %5s %7s %7s" % ("#", "BSSID", "信道", "dBm", "同信道", "评分")]
+    for i, r in enumerate(rows, 1):
+        mark = "  <- 当前" if r["bssid"] == current else ""
+        out.append("%-2d %-18s %-9s %5d %7d %7.1f%s" % (i, r["bssid"], r["channel"], r["dbm"],
+                                                       r["cochannel"], r["score"], mark))
+    return "\n".join(out)
+
+
+def ap_report(a):
+    if a.restore_calm:
+        return wifi_pin.restore_calm()["message"]
+    if a.calm:
+        return wifi_pin.calm_others()["message"]
+    net = net_env.active()
+    if net.get("medium") != "Wi-Fi":
+        return "当前上网接口不是 Wi-Fi（%s）。" % net.get("alias")
+    guid = net.get("guid")
+    with wifi_pin.Wlan(guid) as wlan:
+        cur = wlan.current()
+    ssid, rows = wifi_pin.candidates(net, a.min_dbm)
+    if not cur.get("profile"):
+        return "无线接口未连接，先连上 %s 再执行 ap。" % (ssid or net.get("profile"))
+    cur_dbm = next((r["dbm"] for r in rows if r["bssid"] == cur.get("bssid")), None)
+    head = "SSID %s · 当前 %s（%s dBm，%d Mbps）" % (ssid, cur.get("bssid"), cur_dbm if cur_dbm is not None else "?",
+                                                 (cur.get("rx") or 0) // 1000)
+    if not rows:
+        return head + "\n未扫描到候选 AP（可调低 --min-dbm）。"
+    if a.watch:
+        print(head)
+        wifi_pin.auto_guard(a.interval, cycles=a.cycles, min_dbm=a.min_dbm)
+        return "守护已结束。"
+    if a.bssid:
+        target = a.bssid.lower()
+        if target not in [r["bssid"] for r in rows]:
+            return head + "\n" + ap_table(rows, cur.get("bssid")) + "\n\nBSSID %s 不在可见的 %s 列表里。" % (a.bssid, ssid)
+        profile = cur.get("profile") or net.get("profile")
+        with wifi_pin.Wlan(guid) as wlan:
+            wlan.connect(profile, ssid, target)
+            got = wlan.wait(target, timeout=10)
+        if got and got["bssid"] == target:
+            return head + "\n已锁定 %s（信道 %s）。" % (target, next(r["channel"] for r in rows if r["bssid"] == target))
+        return head + "\n" + ap_table(rows, cur.get("bssid")) + \
+            "\n\n按 BSSID 关联被拒绝，网卡回退到了 %s。部分驱动可能忽略指定 BSSID。" % (
+                got["bssid"] if got else "未连接")
+    if a.bench:
+        logs = []
+        report = wifi_pin.bench(net, cur.get("profile") or net.get("profile"), ssid, rows[:a.top],
+                                count=a.count, log=logs.append)
+        out = [head, ap_table(rows, cur.get("bssid")), "",
+               "%-18s %-9s %6s %8s %8s %7s" % ("BSSID", "信道", "dBm", "平均ms", "p95ms", "丢包%")]
+        for r in report["results"]:
+            out.append("%-18s %-9s %6d %8s %8s %7s" % (
+                r["bssid"], r["channel"], r["dbm"],
+                "-" if r.get("avg_ms") is None else r["avg_ms"],
+                "-" if r.get("p95_ms") is None else r["p95_ms"],
+                "-" if r.get("loss_pct") is None else r["loss_pct"]))
+        if report["best"]:
+            out.append("")
+            out.append("最佳 AP: %s" % report["best"])
+            with wifi_pin.Wlan(guid) as wlan:
+                final = wlan.current()
+            out.append("当前连接: %s" % final.get("bssid"))
+            if final.get("bssid") != report["best"]:
+                out.append("说明: 按 BSSID 关联被驱动拒绝，实际连接以当前 BSSID 为准。")
+        return "\n".join(out)
+    return head + "\n" + ap_table(rows, cur.get("bssid"))
+
+
 def proxy_report():
     server = proxy_fix.current()
     return {"direct_tls": probe.tls(), "system_proxy_tls": probe.tls(server) if server else "off"}
+
+
+def qos_report(a):
+    if not (a.apply or a.remove):
+        return qos_boost.describe(qos_boost.status())
+    result = qos_boost.apply() if a.apply else qos_boost.remove()
+    return result["message"] + "\n仅影响本机上行与本机发出的 ACK。WMM 队列和调度取决于驱动、Windows 与 AP 策略。"
+
+
+def cc_report(a):
+    if not (a.set or a.restore):
+        return cc_boost.describe(cc_boost.status())
+    result = cc_boost.apply(a.set) if a.set else cc_boost.restore()
+    return result["message"] + "\nCTCP 与 CUBIC 在不同丢包模型下表现各异，建议实测对比后再决定是否保留。"
 
 
 def optimize(a, net):
@@ -181,6 +286,12 @@ def _execute(a):
         return bridge.rollback(a.name)
     if cmd == "activity":
         return probe.activity(a.live)
+    if cmd == "ap":
+        return ap_report(a)
+    if cmd == "qos":
+        return qos_report(a)
+    if cmd == "cc":
+        return cc_report(a)
     if cmd == "wifi":
         try:
             net = net_env.active()
@@ -251,12 +362,13 @@ def main(argv=None):
     try:
         result = execute(a)
         if result is not None:
-            show(result)
+            if not runtime_paths.notify_cli(a.cmd, result):
+                show(result)
         return 0
     except Exception as e:
         if a.cmd=="check-update":
             show({"ok":False,"message":str(e)})
-        else:
+        elif not runtime_paths.notify_cli(a.cmd, "操作未完成："+str(e), error=True):
             print("操作未完成", str(e), file=sys.stderr)
         return 1
 

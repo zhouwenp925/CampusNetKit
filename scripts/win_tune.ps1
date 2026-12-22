@@ -132,6 +132,7 @@ function Initialize-Power {
         Add-Type -Namespace Cnk -Name Power -MemberDefinition '
             [DllImport("powrprof.dll")] public static extern uint PowerGetActiveScheme(IntPtr root,out IntPtr scheme);
             [DllImport("powrprof.dll")] public static extern uint PowerReadACValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, out uint index);
+            [DllImport("powrprof.dll")] public static extern uint PowerReadDCValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, out uint index);
             [DllImport("kernel32.dll")] public static extern IntPtr LocalFree(IntPtr p);'
     }
 }
@@ -144,11 +145,15 @@ function Get-ActiveScheme {
     finally { [void][Cnk.Power]::LocalFree($ptr) }
 }
 
-function Get-WirelessAC([guid]$scheme) {
+function Get-WirelessIndex([guid]$scheme,$source) {
     Initialize-Power
     $index = [uint32]0
-    $rc = [Cnk.Power]::PowerReadACValueIndex([IntPtr]::Zero,[ref]$scheme,[ref]$wifiSub,[ref]$wifiMode,[ref]$index)
-    if ($rc) { throw '无法读取无线交流供电模式' }
+    if ($source -eq 'ac') {
+        $rc = [Cnk.Power]::PowerReadACValueIndex([IntPtr]::Zero,[ref]$scheme,[ref]$wifiSub,[ref]$wifiMode,[ref]$index)
+    } else {
+        $rc = [Cnk.Power]::PowerReadDCValueIndex([IntPtr]::Zero,[ref]$scheme,[ref]$wifiSub,[ref]$wifiMode,[ref]$index)
+    }
+    if ($rc -or $index -gt 3) { throw "无法读取无线电源模式 $source" }
     [int]$index
 }
 
@@ -170,7 +175,11 @@ function Get-Plan($net, $preset, $trace=$null) {
         if ($net.medium -eq 'Wi-Fi') {
             try {
                 $scheme = Get-ActiveScheme
-                if ((Get-WirelessAC $scheme) -gt 0) { New-Op 'ac' ($scheme.ToString()) 0 }
+                foreach ($source in 'ac','dc') {
+                    try {
+                        if ((Get-WirelessIndex $scheme $source) -gt 0) { New-Op $source ($scheme.ToString()) 0 }
+                    } catch { Write-Verbose "不支持 $source 无线电源策略" }
+                }
             } catch { Write-Verbose '不支持无线电源策略' }
             $pm = Get-NetAdapterPowerManagement -Name ([WildcardPattern]::Escape($adapter.Name)) -ErrorAction SilentlyContinue
             if ($pm.SelectiveSuspend -eq 'Enabled') { New-Op 'power' 'SelectiveSuspend' 'Disabled' }
@@ -222,7 +231,7 @@ function Read-Current($op, $guid) {
             if ($prop.Count -ne 1 -or !$prop[0].RegistryValue.Count) { throw "无法备份驱动参数 $name" }
             return ,@($prop[0].RegistryValue)
         }
-        'ac' { return Get-WirelessAC ([guid]$name) }
+        {$_ -in 'ac','dc'} { return Get-WirelessIndex ([guid]$name) $op.kind }
         'power' {
             $a = Get-AdapterById $guid
             $state = (Get-NetAdapterPowerManagement -Name ([WildcardPattern]::Escape($a.Name))).SelectiveSuspend
@@ -274,11 +283,12 @@ function Set-Operation($op, $guid) {
             $p = Get-Properties (Get-AdapterById $guid) | Where-Object RegistryKeyword -eq $name
             Set-NetAdapterAdvancedProperty -InputObject $p -RegistryValue ([string[]]@($v)) -NoRestart
         }
-        'ac' {
+        {$_ -in 'ac','dc'} {
             $scheme = [guid]$name
             $cfg = "$env:SystemRoot\System32\powercfg.exe"
-            & $cfg /setacvalueindex $scheme $wifiSub $wifiMode ([int]$v) | Out-Null
-            if ($LASTEXITCODE -or (Get-WirelessAC $scheme) -ne [int]$v) { throw '无线电源设置失败' }
+            $option = if ($op.kind -eq 'ac') { '/setacvalueindex' } else { '/setdcvalueindex' }
+            & $cfg $option $scheme $wifiSub $wifiMode ([int]$v) | Out-Null
+            if ($LASTEXITCODE -or (Get-WirelessIndex $scheme $op.kind) -ne [int]$v) { throw '无线电源设置失败' }
             if ((Get-ActiveScheme) -eq $scheme) {
                 & $cfg /setactive $scheme | Out-Null
                 if ($LASTEXITCODE) { throw '电源方案刷新失败' }
@@ -361,13 +371,13 @@ function Save-Backup($action,$guid,$ops) {
     [IO.File]::Move($path+'.tmp',$path)
     $null = Read-Backup $name
     Get-ChildItem -LiteralPath $folder -File -Filter '*.json' |
-        Where-Object BaseName -Match '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|rollback)$' |
+        Where-Object BaseName -Match '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|rollback|cc|qos|calm)$' |
         Sort-Object Name -Descending | Select-Object -Skip 10 | ForEach-Object {Remove-Item -LiteralPath $_.FullName}
     $name
 }
 
 function Read-Backup($name,$embedded=$null) {
-    if ($name -notmatch '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|rollback)$') { throw '快照名无效' }
+    if ($name -notmatch '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|rollback|cc|qos|calm)$') { throw '快照名无效' }
     Add-Type -AssemblyName System.Security
     if (!$embedded) {
         $doc = [IO.File]::ReadAllText((Join-Path $folder ($name+'.json')),$utf) | ConvertFrom-Json
@@ -490,6 +500,7 @@ function Invoke-Change($q) {
             })
         }
         'rollback' {
+            if ($q.name -match '-(cc|qos|calm)$') { throw '请使用对应的专用恢复命令' }
             $backup = Read-Backup $q.name
             $guid = $backup.guid
             $ops = @($backup.ops)
@@ -586,6 +597,343 @@ function Get-ShortcutPath($name) {
     Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) ("CampusNetKit - " + $name + '.lnk')
 }
 
+# Special operations share the change lock and DPAPI format. Never replay their
+# history without the live ownership record, even when a snapshot survives.
+function Read-Special($path,$kind) {
+    if (!(Test-Path -LiteralPath $path)) { return }
+    $doc = [IO.File]::ReadAllText($path,$utf) | ConvertFrom-Json
+    if (!$doc.protected -or !$doc.snapshot.EndsWith('-'+$kind)) { throw '恢复记录无效，未修改系统' }
+    $backup = Read-Backup $doc.snapshot $doc.protected
+    if ($backup.id -ne $doc.snapshot -or $backup.ops.Count -ne 1 -or $backup.ops[0].kind -ne $kind) {
+        throw '基线类型不符，未修改系统'
+    }
+    $backup
+}
+
+function Update-Special($path,$backup) {
+    $json = $backup | ConvertTo-Json -Depth 10 -Compress
+    $raw = [Security.Cryptography.ProtectedData]::Protect($utf.GetBytes($json),$null,'CurrentUser')
+    $encoded = [Convert]::ToBase64String($raw)
+    $null = Read-Backup $backup.id $encoded
+    Write-AtomicSession $path (@{version=1;snapshot=$backup.id;protected=$encoded} | ConvertTo-Json -Compress)
+}
+
+function Get-CampusQos {
+    Get-NetQosPolicy -ErrorAction Stop | Where-Object { $_.Name -eq 'CampusNetKit-WMM' }
+}
+
+function Get-PolicyStamp($item) {
+    # Include stable CIM fields (identity, template, selectors and actions).
+    $values = [ordered]@{}
+    foreach ($prop in ($item.CimInstanceProperties | Sort-Object Name)) {
+        $values[$prop.Name] = $prop.Value
+    }
+    if (!$item.InstanceID -or !$values.Count) { throw '无法核验策略身份，已停止' }
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $utf.GetBytes(($values | ConvertTo-Json -Depth 6 -Compress))
+        [Convert]::ToBase64String($hash.ComputeHash($bytes))
+    } finally { $hash.Dispose() }
+}
+
+function Get-QosSummary($item) {
+    if (!$item) { return @{present=$false} }
+    @{present=$true;name=$item.Name;dscp=[int]$item.DSCPAction;priority=[int]$item.PriorityValue8021Action;profile=[string]$item.NetworkProfile}
+}
+
+function Invoke-Qos($q) {
+    $name = 'CampusNetKit-WMM'
+    $path = Join-Path (Split-Path $folder -Parent) 'qos_session.json'
+    $policies = @(Get-CampusQos)
+    if ($q.op -eq 'status') {
+        return @{policies=@(foreach ($p in $policies) { Get-QosSummary $p }); congestion=[string](Get-NetTCPSetting -SettingName Internet).CongestionProvider}
+    }
+    if (!$admin -or $q.op -notin 'apply','remove') { throw '需要管理员权限和有效的 QoS 操作' }
+    if ($policies.Count -gt 1) { throw '存在多个同名策略，已停止' }
+    $item = $policies[0]
+    $before = Get-QosSummary $item
+    $record = Read-Special $path 'qos'
+    $result = 'unchanged'
+    if ($item) {
+        if (!$record) {
+            if ($q.op -eq 'apply') {
+                $null = Save-Backup 'qos' '' @((New-Op 'qos' $name $before))
+            }
+            return @{before=$before;after=$before;result='conflict';message='同名策略没有本工具的创建记录，已保留原策略。'}
+        }
+        $saved = $record.ops[0]
+        if ($saved.key -cne $name -or $saved.value.present -ne $false -or
+            !$saved.value.stamp -or $saved.value.stamp -cne (Get-PolicyStamp $item)) {
+            return @{before=$before;after=$before;result='conflict';message='策略已变化或归属不明，未覆盖或删除。'}
+        }
+    }
+    if ($q.op -eq 'remove') {
+        if ($item) {
+            $null = Save-Backup 'qos' '' @((New-Op 'qos' $name $before))
+            $check = @(Get-CampusQos)
+            if ($check.Count -ne 1 -or (Get-PolicyStamp $check[0]) -cne $saved.value.stamp) { throw '策略已变更，请重新检查' }
+            Remove-NetQosPolicy -InputObject $check[0] -Confirm:$false -ErrorAction Stop
+            if (@(Get-CampusQos).Count) { throw '未能确认策略已删除，保留恢复记录' }
+            $result = 'removed'
+        }
+        if ($record) { [IO.File]::Delete($path) }
+        $message = if ($item) { '已移除本工具创建的 QoS 策略并核验结果。' } else { '没有需要移除的本工具策略。' }
+        return @{before=$before;after=@{present=$false};result=$result;message=$message}
+    }
+    if ($item) { return @{before=$before;after=$before;result=$result;message='本工具的 QoS 策略已存在，无需重复创建。'} }
+    if ($record) { throw '原策略已不存在，请先执行 qos --remove 核销记录' }
+    $id = Save-Backup 'qos' '' @((New-Op 'qos' $name $before))
+    Save-Session $path $id
+    $record = Read-Special $path 'qos'
+    $created = $stamp = $null
+    try {
+        $created = New-NetQosPolicy -Name $name -Default -DSCPAction 46 -PriorityValue8021Action 6 -NetworkProfile All -ErrorAction Stop
+        $current = @(Get-CampusQos)
+        if (!$created -or $current.Count -ne 1 -or $current[0].InstanceID -cne $created.InstanceID) {
+            throw '新策略身份回读不一致'
+        }
+        $stamp = Get-PolicyStamp $created
+        if ($stamp -cne (Get-PolicyStamp $current[0]) -or $current[0].DSCPAction -ne 46 -or
+            $current[0].PriorityValue8021Action -ne 6 -or [string]$current[0].NetworkProfile -ne 'All') {
+            throw '新策略回读不一致'
+        }
+        $record.ops[0].value | Add-Member -NotePropertyName stamp -NotePropertyValue $stamp
+        Update-Special $path $record
+    } catch {
+        $problem = $_.Exception.Message
+        $remaining = @(Get-CampusQos)
+        if ($created -and $stamp -and $remaining.Count -eq 1 -and (Get-PolicyStamp $remaining[0]) -ceq $stamp) {
+            Remove-NetQosPolicy -InputObject $remaining[0] -Confirm:$false -ErrorAction Stop
+        }
+        if (!@(Get-CampusQos).Count) { [IO.File]::Delete($path) }
+        throw "创建或核验失败，请用 qos 检查策略。$problem"
+    }
+    @{before=$before;after=(Get-QosSummary $current[0]);result='created';message='已创建并核验本机 QoS 标记策略。可用 qos --remove 撤销。'}
+}
+
+function Get-InternetProvider {
+    ([string](Get-NetTCPSetting -SettingName Internet -ErrorAction Stop).CongestionProvider).ToUpperInvariant()
+}
+
+function Set-InternetProvider($value) {
+    try {
+        Set-NetTCPSetting -SettingName Internet -CongestionProvider $value -ErrorAction Stop
+    } catch {
+        & "$env:SystemRoot\System32\netsh.exe" int tcp set supplemental template=internet "congestionprovider=$($value.ToLowerInvariant())" | Out-Null
+        if ($LASTEXITCODE) { throw "系统不支持设置 $value" }
+    }
+    if ((Get-InternetProvider) -ne $value) { throw '拥塞控制回读失败，保留基线供重试' }
+}
+
+function Invoke-CC($q) {
+    $old = Get-InternetProvider
+    if ($q.op -eq 'status') {
+        return @{internet=$old;templates=@(Get-NetTCPSetting | Where-Object SettingName -ne 'Automatic' |
+            ForEach-Object { @{name=$_.SettingName;provider=[string]$_.CongestionProvider} })}
+    }
+    if (!$admin -or $q.op -notin 'set','restore') { throw '需要管理员权限和有效的 TCP 操作' }
+    $dir = Split-Path $folder -Parent
+    $path = Join-Path $dir 'cc_session.json'
+    $legacy = Join-Path $dir 'cc_previous.json'
+    $record = Read-Special $path 'cc'
+    $previous = $old
+    if ($record) {
+        if ($record.ops[0].key -cne 'Internet') { throw 'TCP 基线不匹配' }
+        $previous = $record.ops[0].value
+    }
+    elseif (Test-Path -LiteralPath $legacy) {
+        $previous = ([string]([IO.File]::ReadAllText($legacy,$utf) | ConvertFrom-Json).previous).ToUpperInvariant()
+    } elseif ($q.op -eq 'restore') {
+        return @{before=$old;after=$old;result='unchanged';message='没有待恢复的 TCP 基线。'}
+    }
+    $target = if ($q.op -eq 'restore') { $previous } else { ([string]$q.provider).ToUpperInvariant() }
+    if ($q.op -eq 'set' -and $target -notin 'CTCP','CUBIC') { throw '只允许 CTCP 或 CUBIC' }
+    $allowed = 'CTCP','CUBIC','NEWRENO','DCTCP','DEFAULT','NONE'
+    if ($previous -notin $allowed -or $old -notin $allowed) { throw '无法确认原算法可恢复，未修改设置' }
+    $result = 'unchanged'
+    if ($old -ne $target) {
+        $id = Save-Backup 'cc' '' @((New-Op 'cc' 'Internet' $old))
+        if (!$record) {
+            if ($previous -ne $old) { $id = Save-Backup 'cc' '' @((New-Op 'cc' 'Internet' $previous)) }
+            Save-Session $path $id
+        }
+        try {
+            Set-InternetProvider $target
+        } catch {
+            $reason = $_.Exception.Message
+            if ((Get-InternetProvider) -ne $old) {
+                try { Set-InternetProvider $old }
+                catch { throw '算法切换和自动回退均未确认，请保留基线并重试 cc --restore' }
+            }
+            if (!$record -and $q.op -eq 'set') { [IO.File]::Delete($path) }
+            throw $reason
+        }
+        $result = 'changed'
+    }
+    if ($q.op -eq 'restore') {
+        if (Test-Path -LiteralPath $legacy) { [IO.File]::Delete($legacy) }
+        [IO.File]::Delete($path)
+    }
+    @{before=$old;after=$target;result=$result;message="Internet 拥塞控制 $old → $target。"}
+}
+
+function Initialize-WifiProfiles {
+    if ('Cnk.Profiles' -as [type]) { return }
+    Add-Type -ReferencedAssemblies 'System.dll','System.Xml.dll' -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.ComponentModel;
+using System.Xml;
+namespace Cnk {
+    public static class Profiles {
+        [DllImport("wlanapi.dll")] static extern int WlanOpenHandle(int v, IntPtr reserved, out int negotiated, out IntPtr h);
+        [DllImport("wlanapi.dll")] static extern int WlanCloseHandle(IntPtr h, IntPtr reserved);
+        [DllImport("wlanapi.dll")] static extern void WlanFreeMemory(IntPtr ptr);
+        [DllImport("wlanapi.dll")] static extern int WlanGetProfileList(IntPtr h, ref Guid id, IntPtr reserved, out IntPtr list);
+        [DllImport("wlanapi.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+        static extern int WlanGetProfile(IntPtr h, ref Guid id, string name, IntPtr reserved, out IntPtr xml, ref int flags, out int access);
+        [DllImport("wlanapi.dll")] static extern int WlanQueryInterface(IntPtr h, ref Guid id, int op, IntPtr reserved, out int size, out IntPtr data, IntPtr type);
+        static void Check(int e) { if (e != 0) throw new Win32Exception(e); }
+
+        public static Dictionary<string,string> Read(Guid id, out string current) {
+            IntPtr h, list, raw;
+            int version, size;
+            IntPtr z = IntPtr.Zero;
+            current = "";
+            var modes = new Dictionary<string,string>(StringComparer.Ordinal);
+            Check(WlanOpenHandle(2,z,out version,out h));
+            try {
+                int rc = WlanQueryInterface(h, ref id, 7, z, out size, out raw, z);
+                if (rc == 0) {
+                    try {
+                        if (size >= 520 && Marshal.ReadInt32(raw) == 1)
+                            current = Marshal.PtrToStringUni(IntPtr.Add(raw,8));
+                    } finally { WlanFreeMemory(raw); }
+                }
+                Check(WlanGetProfileList(h,ref id,z,out list));
+                try {
+                    int count = Marshal.ReadInt32(list);
+                    for (int i=0;i<count;i++) {
+                        // WLAN_PROFILE_INFO: WCHAR[256], DWORD flags. Skip Group Policy.
+                        IntPtr item = IntPtr.Add(list,8+516*i);
+                        if ((Marshal.ReadInt32(item,512)&1)!=0) continue;
+                        string name = Marshal.PtrToStringUni(item);
+                        int flags=0, access;
+                        Check(WlanGetProfile(h,ref id,name,z,out raw,ref flags,out access));
+                        try {
+                            var doc = new XmlDocument();
+                            doc.XmlResolver = null;
+                            doc.LoadXml(Marshal.PtrToStringUni(raw));
+                            XmlNode node = doc.SelectSingleNode("/*/*[local-name()='connectionMode']");
+                            if (node!=null) modes.Add(name,node.InnerText);
+                        } finally { WlanFreeMemory(raw); }
+                    }
+                } finally { WlanFreeMemory(list); }
+            } finally { WlanCloseHandle(h,z); }
+            return modes;
+        }
+    }
+}
+'@
+}
+
+function Get-WifiProfiles([guid]$guid) {
+    Initialize-WifiProfiles
+    $current = ''
+    $modes = [Cnk.Profiles]::Read($guid,[ref]$current)
+    @{current=$current;modes=$modes}
+}
+
+function Set-WifiMode($guid,$name,$mode) {
+    $alias = (Get-AdapterById $guid).Name
+    if (!$name -or !$alias -or $name -match '[*?"\r\n]' -or $alias -match '[*?"\r\n]' -or $mode -notin 'auto','manual') {
+        throw '无线配置名称不适用于精确修改'
+    }
+    & "$env:SystemRoot\System32\netsh.exe" wlan set profileparameter "name=$name" "interface=$alias" "connectionmode=$mode" | Out-Null
+    if ($LASTEXITCODE) { throw '系统拒绝更改无线连接模式' }
+}
+
+function Invoke-Calm($q) {
+    $path = Join-Path (Split-Path $folder -Parent) 'calm_session.json'
+    $record = Read-Special $path 'calm'
+    if ($q.op -eq 'restore') {
+        if (!$record) { return @{changed=@();message='没有待恢复的 Wi-Fi 自动连接记录。'} }
+        $guid = $record.guid
+        $wifi = Get-WifiProfiles $guid
+        $names = @($record.ops[0].value | Where-Object { $wifi.modes[$_] -eq 'manual' })
+        $mode = 'auto'
+        $prior = 'manual'
+    } elseif ($q.op -eq 'apply') {
+        $net = Get-Network
+        if ($net.medium -ne 'Wi-Fi' -or !$net.guid) { return @{changed=@();message='防自动跳网仅 Wi-Fi 可用。当前默认接口不是无线网卡。'} }
+        if ($record) { return @{changed=@();message='已有防跳网记录，请先恢复其它 Wi-Fi 自动连接。'} }
+        $guid = $net.guid
+        $wifi = Get-WifiProfiles $guid
+        if (!$wifi.current) { throw '无法确认当前 Wi-Fi，请检查位置访问权限和连接状态' }
+        $names = @($wifi.modes.Keys | Where-Object { $_ -cne $wifi.current -and $wifi.modes[$_] -eq 'auto' })
+        $mode = 'manual'
+        $prior = 'auto'
+    } else { throw '未知无线操作' }
+    $done = @()
+    $failed = 0
+    if ($names.Count) {
+        $id = Save-Backup 'calm' $guid @((New-Op 'calm' $prior $names))
+        if (!$record) {
+            $record = Read-Backup $id
+        }
+        foreach ($name in $names) {
+            $live = Get-WifiProfiles $guid
+            if ($live.modes[$name] -ne $prior) { continue }
+            if ($mode -eq 'manual' -and ($live.current -cne $wifi.current -or (Get-Network).guid -ne $guid)) {
+                $failed++
+                break
+            }
+            if ($mode -eq 'manual') {
+                # On interruption retain only verified changes and the one in flight.
+                $record.ops[0].value = @($done) + @($name)
+                Update-Special $path $record
+            }
+            try { Set-WifiMode $guid $name $mode } catch { $failed++ }
+            # Trust readback, including when the setter failed after committing.
+            $after = Get-WifiProfiles $guid
+            if ($after.modes[$name] -eq $mode) { $done += $name }
+            elseif ($after.modes[$name] -eq $prior) { $failed++ }
+        }
+    }
+    if ($mode -eq 'manual') {
+        if ($done.Count) {
+            $record.ops[0].value = $done
+            Update-Special $path $record
+        } elseif ($record) { [IO.File]::Delete($path) }
+        if ($done.Count -ne $names.Count -and $names.Count) {
+            # Replace the provisional snapshot with only verified changes.
+            if ($done.Count) {
+                $actual = Save-Backup 'calm' $guid @((New-Op 'calm' 'auto' $done))
+                $record.id = $actual
+                Update-Special $path $record
+            }
+            [IO.File]::Delete((Join-Path $folder ($id+'.json')))
+        }
+        $message = "已将 $($done.Count) 个其它 Wi-Fi 改为手动连接。"
+    } else {
+        $remaining = @()
+        if ($names.Count) {
+            $final = Get-WifiProfiles $guid
+            $remaining = @($names | Where-Object { $final.modes[$_] -eq 'manual' })
+        }
+        if ($remaining.Count) {
+            $record.ops[0].value = $remaining
+            Update-Special $path $record
+            throw '部分 Wi-Fi 未能恢复，已保留记录，请重试'
+        }
+        [IO.File]::Delete($path)
+        $message = "已恢复 $($done.Count) 个 Wi-Fi 自动连接，已删除或已恢复的配置已跳过。"
+    }
+    if ($failed -and $mode -eq 'manual') { $message += '部分设置未成功，请检查连接状态和权限。' }
+    @{changed=$done;message=$message}
+}
+
 function Invoke-Task($q) {
     switch ($q.action) {
         'network' { return Get-Network }
@@ -597,14 +945,24 @@ function Invoke-Task($q) {
             return @{network=$net; changes=$changes; properties=@($trace);rto=(Get-NetTCPSetting -SettingName Internet).InitialRto}
         }
         'activity' { return Get-Activity }
+        'qos' { if ($q.op -eq 'status') { return Invoke-Qos $q } }
+        'cc' { if ($q.op -eq 'status') { return Invoke-CC $q } }
     }
-    if (!$admin -and $q.action -notin 'fuse','links','protect') {
+    if (!$admin -and $q.action -notin 'fuse','links','protect','calm') {
         if ($q.action -ne 'restore') { throw '需要管理员权限' }
         $q | Add-Member -NotePropertyName userOnly -NotePropertyValue $true -Force
     }
     [void][IO.Directory]::CreateDirectory($folder)
-    $lock = [IO.FileStream]::new((Join-Path $folder 'change.lock'),'OpenOrCreate','ReadWrite','None',4096,'DeleteOnClose')
-    try { Invoke-Change $q } finally { $lock.Dispose() }
+    $lock = [IO.FileStream]::new((Join-Path $folder 'change.lock'),[IO.FileMode]::OpenOrCreate,
+        [IO.FileAccess]::ReadWrite,[IO.FileShare]::None,4096,[IO.FileOptions]::DeleteOnClose)
+    try {
+        switch ($q.action) {
+            'cc' { return Invoke-CC $q }
+            'qos' { return Invoke-Qos $q }
+            'calm' { return Invoke-Calm $q }
+            default { return Invoke-Change $q }
+        }
+    } finally { $lock.Dispose() }
 }
 
 if (!$Request) { return }
@@ -625,7 +983,7 @@ try {
         try {
             $params = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"'+$PSCommandPath+'"'),$Request,$id,$sid)
             $child = Start-Process -FilePath "$PSHOME\powershell.exe" -ArgumentList $params -WindowStyle Hidden -Verb RunAs -PassThru -Wait
-            if (!(Test-Path -LiteralPath $out)) { throw '提权未完成，请使用同一 Windows 账户' }
+            if ($child.ExitCode -ne 0 -or !(Test-Path -LiteralPath $out)) { throw '提权未完成，请使用同一 Windows 账户' }
             [Console]::WriteLine([IO.File]::ReadAllText($out,$utf))
         } finally {
             if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out }

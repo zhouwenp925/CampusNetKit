@@ -14,7 +14,7 @@ import sys
 import threading
 
 from core import ROOT, DATA, fetcher, launcher, net_env, portal_guard, probe, smart_boost as smart
-from core import tune_bridge, wifi_scan
+from core import tune_bridge, wifi_scan, wifi_pin
 
 try:
     import tkinter as tk
@@ -49,6 +49,8 @@ def enable_dpi():
 
 def friendly(exc):
     msg = str(exc)
+    if "部分 Wi-Fi 未能恢复" in msg or "无法确认当前 Wi-Fi" in msg:
+        return msg.split(" (PS line")[0]
     if isinstance(exc, FileExistsError):
         return "目标文件已存在，请换个文件名或保存目录。"
     if isinstance(exc, InterruptedError):
@@ -908,7 +910,7 @@ class Desktop:
         self.place(self.label(win,"按需单独使用。游戏模式可能增加弱网丢包和重传。",14,MUTED),25,56,560,28)
         output = self.place(tk.Text(win, font=self.font(14), wrap="word", bg=BG, fg=INK,
                                     relief="flat", padx=self.p(14), pady=self.p(12), spacing3=self.p(6)),
-                            25,214,566,202)
+                            25,276,566,140)
         self.place(self.label(win,"历史快照",16,INK,True),25,431,556,32)
         picker = self.place(ttk.Combobox(win, state="readonly", font=self.font(14)),25,472,376,39)
         self.place(self.label(win,"恢复指定快照只涉及该次记录的设置。撤销智能加速请优先使用主界面的恢复按钮。",
@@ -967,6 +969,14 @@ class Desktop:
                     "降低吞吐或增大延迟。只影响部分 TCP 应用。确定开启吗？", parent=win):
                 task(smart.toggle_game,True)
 
+        def calm(restore):
+            if not restore and not messagebox.askokcancel(
+                    "防自动跳网", "仅 Wi-Fi 可用。将当前网卡其他自动连接的网络改为手动。"
+                    "离开当前网络后可能需要手动连接。可在此恢复。", parent=win):
+                return
+            job = wifi_pin.restore_calm if restore else wifi_pin.calm_others
+            task(lambda: job()["message"], True)
+
         def scan():
             try:
                 net = net_env.active()
@@ -1014,6 +1024,11 @@ class Desktop:
                                          ("创建桌面快捷方式",lambda:task(shortcut,True)),
                                          ("刷新历史快照",history))):
             actions.append(self.button(win,24+i%3*192,96+i//3*55,184,45,caption,fn))
+        card = self.place(tk.Frame(win, bg=BG), 24, 207, 568, 59)
+        self.place(self.label(card, "防自动跳网", 15, INK, True), 12, 3, 168, 28)
+        self.place(self.label(card, "仅 Wi-Fi 可开启", 12, MUTED), 12, 30, 168, 23)
+        actions.append(self.button(card, 192, 7, 146, 44, "一键开启", lambda: calm(False)))
+        actions.append(self.button(card, 346, 7, 214, 44, "恢复其它 Wi-Fi 自动连接", lambda: calm(True)))
         actions.append(self.button(win,412,470,180,43,"恢复所选快照",restore,mode="plain"))
         history()
         write("选择上方工具查看结果。\n\n游戏模式独立保存，需在此单独关闭。路径探测仅测量，不会更改系统设置。")

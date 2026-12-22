@@ -6,7 +6,7 @@ import re
 from .runtime_paths import get_data_dir
 
 APP_NAME = "CampusNetKit"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 # Fork 发布时改为自己的 GitHub 用户名/仓库名。
 GITHUB_REPO = "zhouwenp925/CampusNetKit"
 

@@ -26,8 +26,12 @@ def call(action, admin=False, **params):
     except (ValueError, UnicodeError):
         raise RuntimeError("PowerShell 未返回 JSON，请检查策略或权限 " +
                            proc.stderr.decode("utf-8", "replace")[:350]) from None
+    if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
+        raise RuntimeError("PowerShell 返回的操作结果无效")
     if not result["ok"]:
-        raise RuntimeError(result["error"])
+        raise RuntimeError(result.get("error") or "操作未完成，请检查权限")
+    if proc.returncode or "data" not in result:
+        raise RuntimeError("PowerShell 异常退出，请检查当前设置和恢复记录")
     return result["data"]
 
 
@@ -51,3 +55,16 @@ def rollback(name=None):
 def tune(env, preset, apply=False):
     return call("tune" if apply else "preview", admin=apply,
                 guid=env["guid"], profile=env["profile"], gateway=env["gateway"], preset=preset)
+
+
+def experiment(action, op, **params):
+    from . import telemetry
+    try:
+        result = call(action, admin=True, op=op, **params)
+    except (RuntimeError, OSError):
+        telemetry.record_experiment(action, op, None)
+        raise
+    telemetry.record_experiment(action, op, result)
+    if result.get("result") == "conflict":
+        raise RuntimeError(result["message"])
+    return result

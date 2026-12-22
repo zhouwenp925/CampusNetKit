@@ -229,3 +229,30 @@ def build_debug_report(session_id=None, root=None):
               " / ".join("P%d %s" % (p, fmt(percentile(samples,p)," ms")) for p in (50,90,99)),
               "## 最近决策与操作", *actions, "## 异常", *(list(failures) or ["未记录异常"])]
     return "\n\n".join(parts)
+
+
+def record_experiment(action, op, result):
+    """Keep administrative events separate from active sampling and its history index."""
+    def safe(value):
+        if action == "cc":
+            return value if value in ("CTCP", "CUBIC", "DCTCP", "NEWRENO", "DEFAULT", "NONE") else None
+        if isinstance(value, dict):
+            return {k: v for k, v in value.items()
+                    if k in ("present", "dscp", "priority") and isinstance(v, (bool, int))}
+        return None
+
+    data = result or {}
+    event = sanitize(dict(time=datetime.now().isoformat(timespec="seconds"), action=action, op=op,
+                          before=safe(data.get("before")), after=safe(data.get("after")),
+                          result=data.get("result", "failed") if result else "failed"))
+    try:
+        from .launcher import exclusive
+        with _lock, exclusive(ROOT / "experiments.lock"):
+            path = ROOT / "experiments.jsonl"
+            if path.exists() and path.stat().st_size > 256 * 1024:
+                path.replace(path.with_suffix(".previous.jsonl"))
+            with path.open("a", encoding="utf-8") as out:
+                out.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except OSError:
+        if result:
+            result["message"] += "（本地日志写入失败）"

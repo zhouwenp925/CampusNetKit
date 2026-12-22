@@ -842,8 +842,17 @@ class ReleaseHandler(BaseHTTPRequestHandler):
         base = s.url+"/owner/kit/releases"
         prefix = base+"/download/"+s.tag+"/"
         s.requests.append((self.path,self.headers.get("Range")))
-        if self.path=="/repos/owner/kit/releases/latest":
-            body = json.dumps(dict(tag_name=s.tag,name="CampusNetKit",body="更新说明",
+        manifest = self.path=="/owner/kit/releases/latest/download/update.json"
+        if manifest and s.manifest_error:
+            self.send_error(s.manifest_error)
+            return
+        if not manifest and self.path=="/repos/owner/kit/releases/latest" and s.limited:
+            self.send_response(403)
+            self.send_header("X-RateLimit-Remaining","0")
+            self.end_headers()
+            return
+        if manifest or self.path=="/repos/owner/kit/releases/latest":
+            body = json.dumps(dict(schema=1,repo="owner/kit",tag_name=s.tag,name="CampusNetKit",body="更新说明",
                                    html_url=base+"/tag/"+s.tag,published_at="2026-01-01",
                                    assets=[dict(name=n,browser_download_url=prefix+n,
                                                 size=len(b)) for n,b in s.assets.items()])).encode("utf-8")
@@ -885,6 +894,7 @@ class Releases(unittest.TestCase):
         self.folder = Path(tmp.name)
         s = self.http
         s.tag,s.interrupt,s.requests = "v1.1.0",False,[]
+        s.limited,s.manifest_error = False,None
         self.name = updater.PACKAGES[0]
         self.body = b"MZ"+bytes(range(256))*2000
         self.sha = hashlib.sha256(self.body).hexdigest()
@@ -903,6 +913,41 @@ class Releases(unittest.TestCase):
         self.assertTrue(release["available"])
         expected = updater.expected_hash(release)
         return updater.download_update(release["asset"],expected,progress,cancel)
+
+    def test_manifest_without_api(self):
+        self.http.limited = True
+        info = updater.check_for_update()
+        self.assertEqual(info["source"],"manifest")
+        self.assertTrue(info["available"])
+        self.assertEqual(self.download().read_bytes(),self.body)
+        self.assertFalse(any(path.startswith("/repos/") for path,_ in self.http.requests))
+
+    def test_older_release_api_fallback(self):
+        self.http.manifest_error = 404
+        self.assertEqual(updater.check_for_update()["source"],"api")
+        self.http.requests.clear()
+        self.http.limited = True
+        with self.assertRaisesRegex(updater.UpdateError,"限制"):
+            updater.check_for_update()
+        self.assertEqual(sum(path.startswith("/repos/") for path,_ in self.http.requests),1)
+
+    def test_manifest_integrity(self):
+        from build_exe import write_manifest
+        for name,content in self.http.assets.items():
+            (self.folder/name).write_bytes(content)
+        write_manifest(self.folder,"owner/kit","v1.1.0","说明")
+        data = json.loads((self.folder/"update.json").read_bytes())
+        with patch.object(updater,"_WEB","https://github.com"):
+            def parse(obj):
+                return updater._parse_release(json.dumps(obj).encode(),"owner/kit","manifest")
+            self.assertEqual(parse(data)["body"],"说明")
+            for bad in (dict(data,repo="wrong/repo"),dict(data,assets=[]),dict(data,prerelease=True),
+                        dict(data,html_url="https://example.org"),dict(data,schema=2)):
+                with self.assertRaises(updater.UpdateError):
+                    parse(bad)
+            data["assets"][0]["browser_download_url"] = "https://example.org/CampusNetKit.exe"
+            with self.assertRaises(updater.UpdateError):
+                parse(data)
 
     def test_discovery_and_retry(self):
         self.http.interrupt = True

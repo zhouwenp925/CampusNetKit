@@ -18,6 +18,7 @@ _API = "https://api.github.com"
 _WEB = "https://github.com"
 PACKAGES = ("CampusNetKit.exe", "CampusNetKit-win64.exe")
 SUMS = "SHA256SUMS.txt"
+MANIFEST = "update.json"
 LIMIT = 256*1024*1024
 _verified = {}
 
@@ -55,7 +56,7 @@ def _openers():
     if endpoint:
         host,port = endpoint
         proxy = "http://%s:%d" % (f"[{host}]" if ":" in host else host,port)
-        alive = proxy_fix.inspect_proxy(server,test=lambda s=None:probe.tls(s,"api.github.com",2))=="ALIVE"
+        alive = proxy_fix.inspect_proxy(server,test=lambda s=None:probe.tls(s,"github.com",2))=="ALIVE"
     if not proxy:
         return [direct,direct]
     via = urllib.request.build_opener(urllib.request.ProxyHandler({"https":proxy,"http":proxy}),_Redirect())
@@ -123,6 +124,8 @@ def _transfer(url, limit, target=None, expected_size=0, progress=None, cancel=No
             exc.close()
             if exc.code in (403,429):
                 error = "GitHub 暂时限制了请求，请稍后重试或手动下载。"
+                if url.startswith(_API+"/") and (exc.code==429 or exc.headers.get("X-RateLimit-Remaining")=="0"):
+                    raise UpdateError(error) from exc
             elif exc.code==404:
                 error = "找不到公开发行版，请确认仓库地址及是否已经发布。"
             else:
@@ -139,16 +142,31 @@ def check_for_update():
     repo = version.repository()
     if repo.startswith("YOUR_GITHUB_USERNAME/"):
         return dict(ok=False,available=False,message="尚未配置 GitHub 仓库地址",html_url=_WEB)
-    raw = _transfer(f"{_API}/repos/{repo}/releases/latest", 2*1024*1024)
+    # The stable release asset is served by github.com, without a REST API request.
+    # Fall back to the API for older releases, forks and unavailable assets.
+    try:
+        raw = _transfer(f"{_WEB}/{repo}/releases/latest/download/{MANIFEST}",256*1024)
+        return _parse_release(raw,repo,"manifest")
+    except UpdateError:
+        raw = _transfer(f"{_API}/repos/{repo}/releases/latest", 2*1024*1024)
+        return _parse_release(raw,repo,"api")
+
+
+def _parse_release(raw, repo, source):
     try:
         data = json.loads(raw.decode("utf-8"))
         tag = data["tag_name"]
         newer = version.compare_versions(version.APP_VERSION,tag)<0
-        if data.get("draft"):
+        if tag!=tag.strip() or data.get("draft") or data.get("prerelease"):
+            raise ValueError()
+        if source=="manifest" and (data.get("schema")!=1 or data.get("repo")!=repo):
+            raise ValueError()
+        if any(data.get(key) is not None and not isinstance(data[key],str)
+               for key in ("name","body","published_at")):
             raise ValueError()
         base = f"{_WEB}/{repo}/releases"
         html = data.get("html_url") or f"{base}/tag/{tag}"
-        if not html.startswith(base+"/tag/"):
+        if html not in (f"{base}/tag/{t}" for t in (tag,quote(tag,safe=""))):
             raise ValueError()
         assets = {}
         for item in data.get("assets",[]):
@@ -162,10 +180,14 @@ def check_for_update():
             if not 0<=size<=LIMIT:
                 raise ValueError()
             assets[name] = dict(name=name,url=url,size=size)
-        return dict(ok=True,repo=repo,current=version.APP_VERSION,tag_name=tag,available=newer,
+        package = next((assets[n] for n in PACKAGES if n in assets),None)
+        if source=="manifest" and (not package or SUMS not in assets or
+                                   not package["size"] or not assets[SUMS]["size"]):
+            raise ValueError()
+        return dict(ok=True,repo=repo,current=version.APP_VERSION,tag_name=tag,available=newer,source=source,
                     name=data.get("name") or tag,body=data.get("body") or "本版本未提供更新说明。",
                     published_at=data.get("published_at") or "",html_url=html,
-                    asset=next((assets[n] for n in PACKAGES if n in assets),None),
+                    asset=package,
                     checksum=assets.get(SUMS))
     except (KeyError,TypeError,ValueError,AttributeError) as exc:
         raise UpdateError("发布信息不完整或链接不属于本次发布，请打开 GitHub 核对。") from exc

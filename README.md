@@ -12,6 +12,8 @@
 
 ## 怎么更新和保留原设置
 
+从 v1.0.1 开始，检查更新会优先读取 GitHub 最新正式版的 [update.json](https://github.com/zhouwenp925/CampusNetKit/releases/latest/download/update.json)。窗口显示「发布清单」时，无需使用 GitHub REST API 的匿名请求配额。清单缺失或读取失败时才尝试 API。若仍使用 v1.0.0 且遇到限流，请待配额恢复后重试，或下载最新 EXE 手动替换。
+
 点「检查更新」→「立即下载并更新」→ 核对仓库名并确认。下载过程中可以取消。程序会尝试可用的系统代理与直连，按需断点重试。仅当同一发行版的 `SHA256SUMS.txt` 中有唯一同名记录且 SHA-256 相符时才继续。校验用于发现文件损坏，仍需确认信任发布者。
 
 - 替换前会停止当前窗口的持续采样，保留已应用的网络设置和恢复记录。启动新版后可点「一键恢复默认」或重新开启持续模式。独立守护请先单独停止。
@@ -78,21 +80,21 @@ python selftest.py
 python build_exe.py
 ```
 
-`CampusNetKit.spec` 定义单文件、无控制台构建，仅打包应用代码、运行库和 `scripts/win_tune.ps1` 等必要资源。发布文件是 `dist/CampusNetKit.exe` 和 `dist/SHA256SUMS.txt`。构建工作目录、虚拟环境和本机数据不要提交。参见 [PyInstaller 运行时路径](https://pyinstaller.org/en/stable/runtime-information.html)。
+`CampusNetKit.spec` 定义单文件、无控制台构建，仅打包应用代码、运行库和 `scripts/win_tune.ps1` 等必要资源。发布时同时上传 `dist/CampusNetKit.exe`、`dist/SHA256SUMS.txt` 和 `dist/update.json`。清单自动读取 `.github/releases/v版本号.md` 中的说明。构建工作目录、虚拟环境和本机数据不要提交。参见 [PyInstaller 运行时路径](https://pyinstaller.org/en/stable/runtime-information.html)。
 
 ## 开发者 · 在 GitHub 发布新版本
 
-首次使用先创建自己的 GitHub 仓库，初始化本地 Git 并配置 `origin`，确认仓库允许 Actions 写入 Releases。将 `core/version.py` 中的 `GITHUB_REPO` 改成实际的 `用户名/仓库名`。若仍为默认占位符，Actions 会仅在构建时注入当前仓库名。首次发布可使用现有的 `1.0.0`。
+首次使用先创建自己的 GitHub 仓库，初始化本地 Git 并配置 `origin`，确认仓库允许 Actions 写入 Releases。将 `core/version.py` 中的 `GITHUB_REPO` 改成实际的 `用户名/仓库名`。若仍为默认占位符，Actions 会仅在构建时注入当前仓库名。
 
-之后每次发布先把同一文件里的 `APP_VERSION` 改为新版本。以下三条命令以 `1.0.1` 为例，先确认工作区仅包含要发布的文件。
+之后每次发布先把同一文件里的 `APP_VERSION` 改为新版本。以下三条命令以 `1.0.2` 为例，先确认工作区仅包含要发布的文件。
 
 ```powershell
-git commit -am "Release v1.0.1"
-git tag v1.0.1
-git push origin HEAD v1.0.1
+git commit -am "Release v1.0.2"
+git tag v1.0.2
+git push origin HEAD v1.0.2
 ```
 
-首次提交或有新文件时，先用 `git add` 将需要发布的文件加入版本控制，确认包含 `.github/workflows/release.yml`。也可在 GitHub 的 Actions → Windows Release → Run workflow 手动执行。工作流检查标签和版本一致性，运行自测，构建并验证 EXE 及哈希，再创建或更新对应 Release。使用新的版本号以避免覆盖同名发布文件。预发布标签会标为预发布，应用使用 [GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)。
+首次提交或有新文件时，先用 `git add` 将需要发布的文件加入版本控制，确认包含 `.github/workflows/release.yml`。也可在 GitHub 的 Actions → Windows Release → Run workflow 手动执行。工作流检查标签和版本一致性，运行自测，构建并验证 EXE 及哈希，再创建或更新对应 Release。使用新的版本号以避免覆盖同名发布文件。预发布标签会标为预发布，应用优先读取最新正式版的清单，必要时回退到 [GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)。
 
 ## 命令行（可跳过）
 

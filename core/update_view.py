@@ -113,7 +113,8 @@ class UpdateWindow:
         new = r["available"]
         local = "v"+version.APP_VERSION
         self.title.configure(text=(local+"   →   "+r["tag_name"] if new else "当前已是最新版本 ("+local+")"))
-        self.meta.configure(text=r["repo"]+"    ·    "+r["published_at"].replace("T"," ").replace("Z"," UTC"))
+        source = "发布清单" if r.get("source")=="manifest" else "GitHub API"
+        self.meta.configure(text=r["repo"]+"    ·    "+source+"    ·    "+r["published_at"].replace("T"," ").replace("Z"," UTC"))
         self.body(r["name"]+"\n\n"+r["body"])
         if new and r["asset"] and r["checksum"]:
             self.release = r

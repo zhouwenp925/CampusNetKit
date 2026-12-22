@@ -13,10 +13,10 @@ jobs:
     env:
       PYTHONUTF8: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           architecture: x64
@@ -45,10 +45,13 @@ jobs:
         run: |
           @'
           import hashlib, os, pathlib, subprocess
+          from core import updater, version
           p=pathlib.Path("dist/CampusNetKit.exe")
           result=subprocess.check_output([str(p),"--version"],timeout=45,text=True,encoding="utf-8")
           assert result.strip()=="CampusNetKit "+os.environ["RELEASE_TAG"],result
           assert p.with_name("SHA256SUMS.txt").read_text().strip()==hashlib.sha256(p.read_bytes()).hexdigest()+"  "+p.name
+          info=updater._parse_release(p.with_name("update.json").read_bytes(),version.GITHUB_REPO,"manifest")
+          assert info["tag_name"]==os.environ["RELEASE_TAG"] and info["asset"]["size"]==p.stat().st_size
           '@ | python -
       - name: Publish assets
         shell: pwsh
@@ -57,7 +60,7 @@ jobs:
         run: |
           $tag = $env:RELEASE_TAG
           $PSNativeCommandUseErrorActionPreference = $false
-          $assets = @('dist/CampusNetKit.exe','dist/SHA256SUMS.txt')
+          $assets = @('dist/CampusNetKit.exe','dist/SHA256SUMS.txt','dist/update.json')
           gh release view $tag --json tagName 2>$null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @assets --clobber

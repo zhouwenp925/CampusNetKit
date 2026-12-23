@@ -21,7 +21,7 @@ class InterfaceRow(c.Structure):
                 ("receive_speed", Q), ("counters", Q*18)]
 
 
-def route():
+def routes():
     if os.name != "nt":
         return None
     fn = c.windll.iphlpapi.GetIpForwardTable
@@ -37,7 +37,19 @@ def route():
         if fields[0] or fields[1] or fields[5] == 2:
             continue
         rows.append((fields[9],fields[4],socket.inet_ntoa(struct.pack("<I",fields[3]))))
-    return min(rows)[1:] if rows else None
+    return sorted(rows)
+
+
+def route():
+    rows = routes()
+    return rows[0][1:] if rows else None
+
+
+def underlay_key(net):
+    """Detect changes below a stable VPN without issuing PowerShell every tick."""
+    if net.get("medium") != "Hotspot/Other":
+        return None
+    return tuple((index,hop) for _,index,hop in (routes() or []) if index != net.get("index"))
 
 
 def _radio(guid):
@@ -79,10 +91,21 @@ def _dns(guid):
 class LinkMeter:
     def __init__(self):
         self.last = None
+        self.physical = None
 
     def read(self, net):
         if os.name != "nt" or not net.get("index"):
             return {}
+        underlay = net.get("physical")
+        if net.get("medium") == "Hotspot/Other" and underlay:
+            if self.physical is None:
+                self.physical = LinkMeter()
+            point = self.physical.read(underlay)
+            # DNS and control actions must always use the actual default interface.
+            point.pop("dns_servers", None)
+            point["physical_medium"] = underlay["medium"]
+            point["physical_alias"] = underlay.get("alias")
+            return point
         row = InterfaceRow(index=net["index"])
         if c.windll.iphlpapi.GetIfEntry2(c.byref(row)):
             return {}

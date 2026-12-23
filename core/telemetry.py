@@ -190,12 +190,22 @@ def fmt(value, unit=""):
     return "—" if value is None else "%g%s" % (round(value, 2), unit)
 
 
+def protection_text(row):
+    label = "自动保护 %s 次" if "overall" in row else "旧版计数 %s 次（可能含复测）"
+    return label % row["count"]
+
+
 def comparison_text(row):
     lines = []
-    for key, label in (("before","开启前"),("post","刚开启"),("average","持续均值")):
+    fields = [("before","本段基准"),("post","本段复测"),("average","本段均值")]
+    if "overall" in row:
+        fields.append(("overall","全程均值"))
+    else:
+        fields = [("before","旧版基准"),("post","旧版复测"),("average","旧版分段均值")]
+    for key, label in fields:
         point = row.get(key) or {}
-        lines.append("%s   %s   丢包 %s   DNS %s" % (
-            label, fmt(point.get("ms")," ms"),fmt(point.get("loss"),"%"),fmt(point.get("dns")," ms")))
+        lines.append("%s   %s   抖动 %s   丢包 %s   DNS %s" % (
+            label, fmt(point.get("ms")," ms"),fmt(point.get("jitter")," ms"),fmt(point.get("loss"),"%"),fmt(point.get("dns")," ms")))
     return "\n".join(lines)
 
 
@@ -204,9 +214,18 @@ def build_debug_report(session_id=None, root=None):
     row = next((r for r in rows if session_id is None or r["session_id"] == session_id), None)
     if not row:
         return "暂无可用会话记录。"
-    parts = ["# CampusNetKit · 网络诊断", "%s · %s · %s 秒 · 自动保护 %s 次" %
-             (row["time"], row["network"], row["duration"], row["count"]),
+    parts = ["# CampusNetKit · 网络诊断", "%s · %s · %s 秒 · %s" %
+             (row["time"], row["network"], row["duration"], protection_text(row)),
              "## 效果对比", comparison_text(row), row["verdict"]]
+    total = row.get("overall")
+    if total:
+        parts += ["## 全程统计（不含基准，可能跨网络）",
+                  "%d 段 · %d 轮 · 主测点收到 %d / %d 包 · HTTPS 成功 %d / %d 次" %
+                  (row["segment"],total["rounds"],total["received"],total["sent"],
+                   total["https_ok"],total["https_tests"]),
+                  "实体网关 %s，丢包 %s · 备用测点 %s，丢包 %s" %
+                  (fmt(total.get("gw_ms")," ms"),fmt(total.get("gw_loss"),"%"),
+                   fmt(total.get("other_ms")," ms"),fmt(total.get("other_loss"),"%"))]
     samples, actions, failures = [], deque(maxlen=30), deque(maxlen=12)
     for e in events(row["session_id"], root):
         cat = e["category"]
@@ -225,7 +244,7 @@ def build_debug_report(session_id=None, root=None):
             failures.append(block)
         else:
             actions.append(block)
-    parts += ["## 外网延迟分位数（各轮成功包均值）",
+    parts += ["## 外网延迟分位数（全程周期采样和手动复测，各轮成功包均值）",
               " / ".join("P%d %s" % (p, fmt(percentile(samples,p)," ms")) for p in (50,90,99)),
               "## 最近决策与操作", *actions, "## 异常", *(list(failures) or ["未记录异常"])]
     return "\n\n".join(parts)

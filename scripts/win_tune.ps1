@@ -43,7 +43,24 @@ function Get-Network {
         $reg = Get-ItemProperty -LiteralPath (Get-InterfacePath $guid) -ErrorAction SilentlyContinue
         if ($reg.EnableDHCP) { $dhcp = @($reg.DhcpNameServer -split '[, ]+' | Where-Object {$_}) }
     }
-    [pscustomobject]@{index=$i; alias=$r.InterfaceAlias; guid=$guid; gateway=$r.NextHop
+    # A tunnel's next hop is not the physical access point. Keep the active
+    # route for traffic and expose a separate, read-only physical route.
+    $physical = $null
+    if ($medium -eq 'Hotspot/Other') {
+        foreach ($candidate in $routes) {
+            $idx = [int]$candidate.InterfaceIndex
+            if ($idx -eq $i) { continue }
+            $nic = Get-NetAdapter -InterfaceIndex $idx -IncludeHidden -ErrorAction SilentlyContinue
+            if (!$nic.HardwareInterface -or !$nic.InterfaceGuid) { continue }
+            $type = if ($nic.InterfaceType -eq 71 -or [int]$nic.NdisPhysicalMedium -in 1,9) { 'Wi-Fi' }
+                    elseif ($nic.InterfaceType -eq 6 -or [int]$nic.NdisPhysicalMedium -eq 14) { 'Ethernet' }
+                    else { continue }
+            $physical = @{index=$idx;guid=[string]$nic.InterfaceGuid;medium=$type
+                alias=$candidate.InterfaceAlias;gateway=$candidate.NextHop}
+            break
+        }
+    }
+    [pscustomobject]@{physical=$physical;index=$i; alias=$r.InterfaceAlias; guid=$guid; gateway=$r.NextHop
         metric=([int]$r.RouteMetric + [int]$links[$i].InterfaceMetric); mtu=$links[$i].NlMtu
         medium=$medium; profile=[string]$profile.Name; dns=@($dns.ServerAddresses); dhcp=$dhcp
         hotspot=([string]$profile.Name -match 'hotspot|热点|iphone|个人熱點|androidap' -or $r.NextHop -eq '172.20.10.1')}
@@ -157,9 +174,10 @@ function Get-WirelessIndex([guid]$scheme,$source) {
     [int]$index
 }
 
-function Get-Plan($net, $preset, $trace=$null) {
+function Get-Plan($net, $preset, $trace=$null, $automatic=$false) {
     if ($preset -notin 'balanced','stable','game') { throw '未知预设' }
-    if ($net.medium -ne 'Hotspot/Other') {
+    if ($automatic -and $net.medium -eq 'Hotspot/Other') { return }
+    if (!$automatic -and $net.medium -ne 'Hotspot/Other') {
         $adapter = Get-AdapterById $net.guid
         $props = @(Get-Properties $adapter)
         foreach ($op in Get-Goals $net.medium $props $trace) {
@@ -173,17 +191,19 @@ function Get-Plan($net, $preset, $trace=$null) {
             $op
         }
         if ($net.medium -eq 'Wi-Fi') {
-            try {
-                $scheme = Get-ActiveScheme
-                foreach ($source in 'ac','dc') {
-                    try {
-                        if ((Get-WirelessIndex $scheme $source) -gt 0) { New-Op $source ($scheme.ToString()) 0 }
-                    } catch { Write-Verbose "不支持 $source 无线电源策略" }
-                }
-            } catch { Write-Verbose '不支持无线电源策略' }
             $pm = Get-NetAdapterPowerManagement -Name ([WildcardPattern]::Escape($adapter.Name)) -ErrorAction SilentlyContinue
             if ($pm.SelectiveSuspend -eq 'Enabled') { New-Op 'power' 'SelectiveSuspend' 'Disabled' }
         }
+    }
+    if ($net.medium -eq 'Wi-Fi') {
+        try {
+            $scheme = Get-ActiveScheme
+            foreach ($source in 'ac','dc') {
+                try {
+                    if ((Get-WirelessIndex $scheme $source) -gt 0) { New-Op $source ($scheme.ToString()) 0 }
+                } catch { Write-Verbose "不支持 $source 无线电源策略" }
+            }
+        } catch { Write-Verbose '不支持无线电源策略' }
     }
     $rto = (Get-NetTCPSetting -SettingName Internet).InitialRto
     if ($rto -and $rto -ne 1000) { New-Op 'tcp' 'InitialRto' 1000 }
@@ -371,13 +391,13 @@ function Save-Backup($action,$guid,$ops) {
     [IO.File]::Move($path+'.tmp',$path)
     $null = Read-Backup $name
     Get-ChildItem -LiteralPath $folder -File -Filter '*.json' |
-        Where-Object BaseName -Match '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|rollback|cc|qos|calm)$' |
+        Where-Object BaseName -Match '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|driver|rollback|cc|qos|calm)$' |
         Sort-Object Name -Descending | Select-Object -Skip 10 | ForEach-Object {Remove-Item -LiteralPath $_.FullName}
     $name
 }
 
 function Read-Backup($name,$embedded=$null) {
-    if ($name -notmatch '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|rollback|cc|qos|calm)$') { throw '快照名无效' }
+    if ($name -notmatch '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|driver|rollback|cc|qos|calm)$') { throw '快照名无效' }
     Add-Type -AssemblyName System.Security
     if (!$embedded) {
         $doc = [IO.File]::ReadAllText((Join-Path $folder ($name+'.json')),$utf) | ConvertFrom-Json
@@ -453,15 +473,15 @@ function Invoke-Change($q) {
     $action = $q.action
     $guid = ''
     $incremental = $action -in 'maintain','protect'
-    $opening = $action -in 'smart','game'
-    $closing = $action -in 'restore','gameoff'
-    $kind = if ($action -in 'game','gameoff') { 'game' } else { 'smart' }
+    $opening = $action -in 'smart','game','driver'
+    $closing = $action -in 'restore','gameoff','driveroff'
+    $kind = if ($action -in 'driver','driveroff') { 'driver' } elseif ($action -in 'game','gameoff') { 'game' } else { 'smart' }
     $session = Join-Path (Split-Path $folder -Parent) ($kind + '_session.json')
     $exists = Test-Path -LiteralPath $session
     if (($opening -and $exists) -or ($closing -and !$exists)) {
         return @{changed=@();active=$exists}
     }
-    if ($action -in 'tune','dns','smart','game','maintain') {
+    if ($action -in 'tune','dns','smart','game','maintain','driver') {
         $net = Get-Network
         $guid = $net.guid
         if (!$guid -or $guid -ne $q.guid -or $net.profile -ne $q.profile -or $net.gateway -ne $q.gateway) { throw '活动网卡已变化，请重新执行' }
@@ -471,7 +491,9 @@ function Invoke-Change($q) {
             if ($q.preset -notin 'stable','balanced') { throw '智能方案无效' }
             $ops = @(
                 if (Test-LocalProxy $q.expected) { Get-ProxyPlan $true }
-                if (!$q.dnsOnly) { Get-Plan $net $q.preset }
+                if (!$q.dnsOnly) {
+                    Get-Plan $net $q.preset $null $true | Where-Object kind -in 'ac','dc','tcp'
+                }
                 if ($q.servers.Count -and $net.medium -ne 'Hotspot/Other') {
                     if (($net.dns -join ',') -ne ($q.previousDns -join ',')) { throw '网络解析设置已变化，请重新检测' }
                     New-Op 'dns' 'IPv4' @{auto=$false;servers=$q.servers}
@@ -483,7 +505,11 @@ function Invoke-Change($q) {
                 New-Op 'game' $key @{type='DWord';data=1}
             })
         }
-        {$_ -in 'restore','gameoff'} {
+        'driver' {
+            if ($net.medium -notin 'Wi-Fi','Ethernet') { throw '请先连接实体网卡' }
+            $ops = @(Get-Plan $net 'stable' | Where-Object kind -in 'nic','power')
+        }
+        {$_ -in 'restore','gameoff','driveroff'} {
             $saved = [IO.File]::ReadAllText($session,$utf) | ConvertFrom-Json
             if ($saved.snapshot -ne $q.snapshot -or !$saved.snapshot.EndsWith('-'+$kind)) { throw '恢复记录已变化，请刷新' }
             $backup = Read-Backup $saved.snapshot $saved.protected
@@ -500,7 +526,7 @@ function Invoke-Change($q) {
             })
         }
         'rollback' {
-            if ($q.name -match '-(cc|qos|calm)$') { throw '请使用对应的专用恢复命令' }
+            if ($q.name -match '-(cc|qos|calm|driver)$') { throw '请使用对应的专用恢复命令' }
             $backup = Read-Backup $q.name
             $guid = $backup.guid
             $ops = @($backup.ops)
@@ -517,6 +543,12 @@ function Invoke-Change($q) {
         default { throw '未知操作' }
     }
     if (!$ops.Count) { return @{changed=@(); message='无可用或待修改项'} }
+    if (@($ops | Where-Object kind -in 'nic','power').Count) {
+        if ($action -in 'smart','maintain','protect','fuse') { throw '自动模式禁止更改驱动' }
+        if ($action -in 'driver','driveroff','tune' -and $q.acceptRestart -ne $true) {
+            throw '修改驱动可能短暂断网，请先确认允许重启网卡'
+        }
+    }
     $undo = @(foreach ($op in $ops) {
         $target = Get-OpGuid $op $guid
         $undoOp = New-Op $op.kind $op.key (Read-Current $op $target)
@@ -941,7 +973,7 @@ function Invoke-Task($q) {
             $net = Get-Network
             if ($q.guid -ne $net.guid) { throw '路由变化' }
             $trace = New-Object System.Collections.ArrayList
-            $changes = @(Get-Plan $net $q.preset $trace)
+            $changes = @(Get-Plan $net $q.preset $trace ([bool]$q.automatic))
             return @{network=$net; changes=$changes; properties=@($trace);rto=(Get-NetTCPSetting -SettingName Internet).InitialRto}
         }
         'activity' { return Get-Activity }

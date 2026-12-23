@@ -3,10 +3,11 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import time
 
-from . import DATA, dns_boost, launcher, net_env, probe, proxy_fix, tune_bridge, wifi_scan
+from . import DATA, dns_boost, launcher, net_env, probe, proxy_fix, tune_bridge
 
 SESSION = DATA / "smart_session.json"
 GAME = DATA / "game_session.json"
+DRIVER = DATA / "driver_session.json"
 LOCK = DATA / "smart.lock"
 OFFLINE = "当前未连网，请先检查 Wi-Fi 或网线"
 PORTAL = "当前校园网尚未登录或已掉线，请先在浏览器完成登录，再点击加速。"
@@ -44,6 +45,23 @@ def _disconnected(status, url=None, net=None):
                 server=None, label=_classify(net, {})[0], preset="balanced", wireless={})
 
 
+def measure_path(net, count=20):
+    """Same targets and workload on both sides. No active scan or DNS race."""
+    primary = net["dns"][:1]
+    ping = _optional(probe.benchmark, {}, net, probe.TARGET, count)
+    # Only measure the current resolver here. Rank candidates outside this window.
+    dns = _optional(dns_boost.rank, [], dict(dns=primary, dhcp=[]), primary) if primary else []
+    return dict(ping=ping, dns=dns, https=_optional(probe.https_check, None))
+
+
+def same_path(a,b):
+    def key(net):
+        local = net.get("physical") or {}
+        return (net.get("guid"), net.get("gateway"), net.get("profile"),
+                local.get("guid"), local.get("gateway"))
+    return key(a) == key(b)
+
+
 def inspect_network_brief(progress=None, *, full=False, dns_enabled=True):
     _progress(progress, 6, "正在识别网络和登录状态")
     with ThreadPoolExecutor(2) as pool:
@@ -60,16 +78,17 @@ def inspect_network_brief(progress=None, *, full=False, dns_enabled=True):
 
     _progress(progress, 20, "正在测量延迟、丢包和网页解析速度")
     server = proxy_fix.current(static_only=True)
-    candidates = None if full and dns_enabled and net["medium"] != "Hotspot/Other" else net["dns"][:1]
-    with ThreadPoolExecutor(4) as pool:
-        tests = pool.submit(_optional, probe.benchmark, {}, net, probe.TARGET, 20 if full else 4)
-        proxy = pool.submit(_optional, proxy_fix.inspect_proxy, "UNKNOWN", server)
-        dns = pool.submit(_optional, dns_boost.rank, [], net, candidates) if candidates != [] else None
-        wireless = (_optional(wifi_scan.scan, {}, net) if net["medium"] == "Wi-Fi" else {})
-        label, preset = _classify(net, wireless)
-        info = dict(status=status, url=None, net=net, label=label, preset=preset, wireless=wireless,
-                    ping=tests.result(), proxy=proxy.result(), server=server, dns=dns.result() if dns else [])
-    return info
+    measured = measure_path(net, 20 if full else 4)
+    proxy = _optional(proxy_fix.inspect_proxy, "UNKNOWN", server)
+    # Keep the measured primary value. Only probe alternative servers afterwards.
+    if full and dns_enabled and net["medium"] != "Hotspot/Other":
+        candidates = [x for x in dict.fromkeys(net["dns"][1:]+net["dhcp"]+list(dns_boost.CANDIDATES))
+                      if x not in net["dns"][:1]]
+        if candidates:
+            measured["dns"] += _optional(dns_boost.rank, [], dict(dns=[],dhcp=[]), candidates)
+    label, preset = _classify(net, {})
+    return dict(status=status, url=None, net=net, label=label, preset=preset, wireless={},
+                proxy=proxy, server=server, **measured)
 
 
 def current_dns(info):
@@ -124,11 +143,11 @@ def comparison(before, after):
 
 def congestion(info):
     ping = info.get("ping", {})
-    gateway = info.get("net", {}).get("gateway")
-    if (gateway and gateway != probe.TARGET and ping.get(gateway, {}).get("loss_pct") == 0
-            and 10 <= ping.get(probe.TARGET, {}).get("loss_pct", 0) < 100):
-        return "网关未丢包，外网丢包较高，可能是学校或运营商出口拥堵。建议用防断流下载。"
-    return ""
+    if (ping.get(probe.TARGET, {}).get("loss_pct") or 0) < 10:
+        return ""
+    if info.get("https") and ping.get(probe.SECONDARY, {}).get("loss_pct") == 0:
+        return "主测点丢包，备用测点和 HTTPS 正常，无法据此判定断网。"
+    return "外网探测出现丢包，请结合实体网关、备用测点和 HTTPS 结果判断。"
 
 
 def _result(title, brief=None, details="", **extra):
@@ -140,7 +159,7 @@ def _blocked(info):
 
 
 def _retest(info,cancel=None):
-    # Compare the same adapter, gateway and fixed external IP even after a driver restart.
+    # Compare the same adapter, gateway and fixed external IP across both measurement windows.
     original = info["net"]
     deadline = time.monotonic() + 32
     current = None
@@ -148,16 +167,16 @@ def _retest(info,cancel=None):
         if cancel is not None and cancel.is_set():
             return None
         current = _optional(net_env.active, None)
-        if current and all(current.get(k) == original.get(k) for k in ("guid", "gateway", "profile")):
+        if current and same_path(original, current):
             state, url = net_env.detect()
             if state == "portal":
                 return _disconnected(state, url, current)
             if state == "online":
-                with ThreadPoolExecutor(2) as pool:
-                    ping = pool.submit(_optional, probe.benchmark, {}, original, probe.TARGET, 20)
-                    primary = current["dns"][:1]
-                    dns = _optional(dns_boost.rank, [], current, primary) if primary else []
-                return dict(info, net=current, ping=ping.result(), dns=dns, server=None, proxy="UNKNOWN")
+                result = measure_path(current)
+                final = _optional(net_env.active, None)
+                if not final or not same_path(current, final):
+                    return None
+                return dict(info, net=current, server=None, proxy="UNKNOWN", **result)
         if cancel is not None:
             cancel.wait(1)
         else:
@@ -165,12 +184,12 @@ def _retest(info,cancel=None):
     return None
 
 
-def _describe(kinds, info):
+def _describe(kinds):
     items = []
     if "user" in kinds:
         items.append("已关闭失效的本机代理")
-    if set(kinds).intersection(("nic", "power", "ac", "dc")):
-        items.append("已优化有线网卡" if info["net"]["medium"] == "Ethernet" else "已优化无线连接")
+    if set(kinds).intersection(("ac", "dc")):
+        items.append("已调整无线电源计划")
     if "tcp" in kinds:
         items.append("已调整连接重试时间")
     if "dns" in kinds:
@@ -189,15 +208,15 @@ def run_smart_boost(progress=None, dns_enabled=True):
             return _blocked(info)
         _progress(progress, 40, "正在匹配当前网络的安全设置")
         net = info["net"]
-        preview = tune_bridge.tune(net, plan["preset"])
+        preview = tune_bridge.automatic_plan(net, plan["preset"])
         if plan["expected"]:
             now = proxy_fix.current(static_only=True)
             if now != plan["expected"] or proxy_fix.inspect_proxy(now) != "DEAD":
                 plan["expected"] = None
         notes = [VPN] if net["medium"] == "Hotspot/Other" else []
-        if not preview["changes"] and not plan["expected"] and not plan["servers"]:
+        if not preview.get("changes") and not plan["expected"] and not plan["servers"]:
             notes.append(congestion(info) or "未发现有明确收益的调整，已保留原设置。")
-            return _result("当前设置已合适", info, " ".join(notes))
+            return _result("本次未修改设置", info, " ".join(notes))
         status, url = net_env.detect()
         if status != "online":
             return _blocked(_disconnected(status, url, net))
@@ -205,9 +224,9 @@ def run_smart_boost(progress=None, dns_enabled=True):
         changed = tune_bridge.call("smart", admin=True, **plan)
         if not changed.get("changed"):
             return _result("无需进一步调整", info, " ".join(notes))
-        _progress(progress, 76, "已优化网卡与连接，正在等待网络恢复")
-        notes.insert(0, _describe(changed["kinds"], info))
-        _progress(progress, 85, "正在验证提速效果，请等待网络重连和复测")
+        _progress(progress, 76, "已应用非驱动设置，正在重新确认路径")
+        notes.insert(0, _describe(changed["kinds"]))
+        _progress(progress, 85, "正在按相同条件复测")
         result = _retest(info)
         if not result:
             title = "已应用设置，网络尚未恢复或已切换，请刷新"
@@ -239,7 +258,7 @@ def run_smart_restore(progress=None):
         _progress(progress, 55, "正在按相反顺序恢复原设置")
         _restore(SESSION, "restore")
         _progress(progress, 100, "恢复完成")
-        return _result("已恢复加速前的网络设置", details="网卡重新连接可能需要几秒钟。")
+        return _result("已恢复加速前的网络设置", details="已按备份还原本次加速涉及的设置。")
 
 
 def toggle_game():
@@ -251,3 +270,24 @@ def toggle_game():
             return "请先连接实体网卡，再使用游戏模式。"
         tune_bridge.call("game", admin=True, **{k: net[k] for k in ("guid", "gateway", "profile")})
         return "已开启游戏模式，部分程序需要重新连接。"
+
+
+def toggle_driver(restore):
+    """Explicit GUI operation. Keep its encrypted baseline beyond history rotation."""
+    with launcher.exclusive(LOCK):
+        if DRIVER.exists() != restore:
+            raise RuntimeError("恢复记录已变化，请刷新后重试")
+        if restore:
+            saved = json.loads(DRIVER.read_text("utf-8"))
+            tune_bridge.call("driveroff", admin=True, snapshot=saved["snapshot"], acceptRestart=True)
+            if DRIVER.exists():
+                raise RuntimeError("恢复失败，已保留恢复记录")
+            return "已恢复上次单独调整的网卡驱动设置。"
+        net = net_env.active()
+        if net["medium"] not in ("Wi-Fi","Ethernet"):
+            return "当前默认路由不是实体网卡，未调整驱动。"
+        result = tune_bridge.call("driver", admin=True, acceptRestart=True,
+                                  **{k:net[k] for k in ("guid","profile","gateway")})
+        if not result.get("changed"):
+            return "未发现需要调整的驱动项。"
+        return "已单独调整 %d 项驱动设置，可在这里恢复。" % len(result["changed"])

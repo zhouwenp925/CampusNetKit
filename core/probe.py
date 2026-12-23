@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from .tune_bridge import call
 
 TARGET = "223.5.5.5"
+SECONDARY = "119.29.29.29"
 TLS_HOSTS = ("www.baidu.com", "www.qq.com")
 
 
@@ -104,23 +105,58 @@ def measure(target, count=20):
     return metrics(samples)
 
 
+def https_check():
+    """A verified HTTP response over TLS, not just an open TCP socket."""
+    return tls(timeout=2) == "ok"
+
+
+def gateway_for(net):
+    """Do not attribute a tunnel next hop or a routed probe to the local radio."""
+    local = net.get("physical") if net.get("medium") == "Hotspot/Other" else net
+    gateway = (local or {}).get("gateway")
+    if not gateway or gateway in ("0.0.0.0", TARGET, SECONDARY):
+        return None
+    if local is not net:
+        if os.name != "nt":
+            return None
+        index = c.c_uint32()
+        address = c.c_uint32(int.from_bytes(socket.inet_aton(gateway), "little"))
+        if c.windll.iphlpapi.GetBestInterface(address, c.byref(index)) or index.value != local.get("index"):
+            return None
+    return gateway
+
+
 def benchmark(net, target=TARGET, count=20):
     hosts = [target]
-    if net.get("gateway") not in (None, "", "0.0.0.0", target):
-        hosts.insert(0, net["gateway"])
-    with ThreadPoolExecutor(2) as pool:
-        return dict(zip(hosts, pool.map(lambda h: measure(h, count), hosts)))
+    if target == TARGET:
+        hosts.insert(0, SECONDARY)
+    gateway = gateway_for(net)
+    if gateway and gateway not in hosts:
+        hosts.insert(0, gateway)
+    def run(host):
+        try:
+            return measure(host, count)
+        except (OSError, ValueError, RuntimeError):
+            return None
+    with ThreadPoolExecutor(len(hosts)) as pool:
+        return {host:row for host,row in zip(hosts,pool.map(run,hosts)) if row is not None}
 
 
-def diagnose(results):
-    first, last = list(results.values())[0], list(results.values())[-1]
-    if not last["received"]:
-        return "目标无 ICMP 响应，可能限流或过滤，结合网页直连结果判断"
-    if len(results) > 1 and first["received"] and first["loss_pct"] >= 5 and last["loss_pct"] >= 5:
-        return "网关与外部均丢包，先检查信道、信号或网线"
-    if last["loss_pct"] >= 5:
-        return "外部丢包，换目标复测并检查出口拥塞与后台流量"
-    return "外部未见明显丢包，若网页慢请检查代理、DNS 与认证"
+def diagnose(results, target=TARGET, gateway=None, https=None):
+    main = results.get(target)
+    other = results.get(SECONDARY) if target == TARGET else None
+    local = results.get(gateway) if gateway else None
+    if not main:
+        return "主测点没有有效样本"
+    if main["loss_pct"] >= 5:
+        if other and other["loss_pct"] < 5 and https:
+            return "主测点丢包，另一测点与 HTTPS 正常，可能存在单点限速"
+        if local and local["received"] and local["loss_pct"] >= 5:
+            return "实体网关与外网均有丢包，先检查无线信号或网线"
+        if not main["received"] and https:
+            return "HTTPS 可达，ICMP 无响应不能判定断网"
+        return "外网探测有丢包，建议结合其它目标和应用实际体验复测"
+    return "主测点未见明显丢包，若网页慢请检查代理、DNS 与认证"
 
 
 def pmtu(target, net, send=echo):

@@ -140,6 +140,8 @@ class LogViewer:
 
     @staticmethod
     def tag(e):
+        if e["category"] in ("self_heal","auto_optimize"):
+            return "self_heal" if e["data"].get("protected") else e["level"]
         return e["level"] if e["level"]!="info" else e["category"]
 
     def replace(self,w,text):
@@ -182,7 +184,7 @@ class LogViewer:
             self.tree.delete(*self.tree.get_children())
             for sid,r in self.rows.items():
                 before,after = r["before"],r["average"] or r["post"]
-                caption = "%s  %s 秒\n%s\n%s → %s ms   丢包 %s → %s\n%s" % (
+                caption = "%s  %s 秒\n%s\n本段 %s → %s ms   丢包 %s → %s\n%s" % (
                     r["time"].replace("T"," "),r["duration"],r["network"][:24],
                     log.fmt(before.get("ms")),log.fmt(after.get("ms")),log.fmt(before.get("loss"),"%"),
                     log.fmt(after.get("loss"),"%"),r["verdict"].split(" · ")[0][:20])
@@ -202,8 +204,8 @@ class LogViewer:
             return
         sid = self.session = self.tree.selection()[0]
         row = self.rows[sid]
-        self.card.config(text="%s   ·   自动保护 %s 次\n%s\n%s" % (
-            row["network"],row["count"],log.comparison_text(row),row["verdict"]))
+        self.card.config(text="%s   ·   %s\n%s\n%s" % (
+            row["network"],log.protection_text(row),log.comparison_text(row),row["verdict"]))
         self.serial += 1
         tag = self.serial
         self.saved = []

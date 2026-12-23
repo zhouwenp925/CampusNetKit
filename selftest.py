@@ -253,6 +253,13 @@ class Offline(unittest.TestCase):
         self.assertIn(str(os.getpid()), results[0])
         self.assertFalse(list(self.folder.iterdir()))
 
+    def test_driver_restart_gate(self):
+        args = cli.parser().parse_args(["tune","--apply"])
+        with patch.object(cli.bridge,"tune",return_value={"changes":[{"kind":"nic"}]}) as plan, \
+                patch.object(cli,"show"), self.assertRaisesRegex(ValueError,"accept-restart"):
+            cli.optimize(args,{})
+        self.assertEqual(plan.call_count,1)
+
     def test_game_gate(self):
         args = cli.parser().parse_args(["tune", "--preset", "game", "--apply"])
         with self.assertRaises(ValueError), patch("sys.stderr"):
@@ -327,6 +334,37 @@ class Smart(unittest.TestCase):
                          ping={probe.TARGET: probe.metrics([70]*20)}, wireless={"current_network":[1,2]},
                          dns=[dict(server="10.0.0.1", received=3, median_ms=80),
                               dict(server="223.5.5.5", received=3, median_ms=45)])
+
+    def test_symmetric_measurements_without_active_scan(self):
+        with patch.object(net_env,"active",return_value=self.net), \
+                patch.object(net_env,"detect",return_value=("online",None)), \
+                patch.object(proxy_fix,"current",return_value=None), \
+                patch.object(wifi_scan,"scan",side_effect=AssertionError("active scan")), \
+                patch.object(probe,"measure",return_value=probe.metrics([10]*20)) as ping, \
+                patch.object(probe,"https_check",return_value=True) as secure, \
+                patch.object(dns,"rank",side_effect=lambda *args:[]) as rank:
+            before = smart.inspect_network_brief(full=True)
+            after = smart._retest(before)
+        self.assertTrue(after["https"])
+        self.assertEqual(secure.call_count,2)
+        self.assertEqual(before["ping"],after["ping"])
+        self.assertCountEqual([a[0] for a in ping.call_args_list],
+                              [(addr,20) for addr in (self.net["gateway"],probe.TARGET,probe.SECONDARY)]*2)
+        self.assertEqual(rank.call_count,3)
+        self.assertEqual(rank.call_args_list[0],rank.call_args_list[-1])
+        self.assertNotIn(self.net["dns"][0],rank.call_args_list[1][0][1])
+
+    def test_vpn_underlay_and_cross_checks(self):
+        tunnel = dict(self.net,medium="Hotspot/Other",guid="meta",gateway="0.0.0.0",physical=self.net)
+        self.assertFalse(smart.same_path(tunnel,dict(tunnel,physical=dict(self.net,gateway="10.1.1.1"))))
+        stats = {probe.TARGET:probe.metrics([None]*3),probe.SECONDARY:probe.metrics([18]*3),
+                 self.net["gateway"]:probe.metrics([2]*3),"0.0.0.0":probe.metrics([0]*3)}
+        p = cb.point(stats,tunnel,5,{},https=True)
+        self.assertIsNone(p["ms"])
+        self.assertEqual((p["gw_ms"],p["physical"],p["other_ms"]),(2,"Wi-Fi",18))
+        self.assertIn("主测点丢包",cb.verdict({}, {},p))
+        self.assertIn("主测点",probe.diagnose(stats,https=True))
+        self.assertIsNone(probe.gateway_for(dict(tunnel,physical=None)))
 
     def test_network_matrix(self):
         for medium, hotspot, count, policy in (("Wi-Fi", False, 3, "stable"), ("Wi-Fi", False, 1, "balanced"),
@@ -403,6 +441,7 @@ class Smart(unittest.TestCase):
                 patch.object(net_env,"detect",return_value=("online",None)), \
                 patch.object(net_env,"active",return_value=self.net), \
                 patch.object(dns,"rank",return_value=[]), \
+                patch.object(probe,"https_check",return_value=True), \
                 patch.object(probe,"benchmark",return_value={probe.TARGET:probe.metrics([35]*20)}) as ping:
             report = smart.run_smart_boost(lambda n,msg:steps.append(n))
             self.assertTrue(report["active"])
@@ -435,7 +474,10 @@ class Smart(unittest.TestCase):
     def test_congestion(self):
         self.info["ping"][self.net["gateway"]] = probe.metrics([1]*20)
         self.info["ping"][probe.TARGET] = probe.metrics([15]*16+[None]*4)
-        self.assertIn("出口", smart.congestion(self.info))
+        self.assertNotIn("出口", smart.congestion(self.info))
+        self.info["https"] = True
+        self.info["ping"][probe.SECONDARY] = probe.metrics([20]*20)
+        self.assertIn("主测点",smart.congestion(self.info))
 
     def test_headless_gui(self):
         cmd = "import sys;sys.modules['tkinter']=None;import gui_app;assert gui_app.tk is None;gui_app.launch()"
@@ -540,8 +582,8 @@ class LocalLogs(unittest.TestCase):
         self.assertEqual([row[k]["ms"] for k in ("before","post","current","average","recent")],
                          [50,40,20,30,25])
         self.assertTrue(row["series"][-1]["mark"])
-        self.assertIn("显著提速",row["verdict"])
-        for p,term in ((dict(ms=49),"持续稳定"),(dict(ms=80),"不及开启前"),
+        self.assertIn("本段均值下降",row["verdict"])
+        for p,term in ((dict(ms=49),"持续稳定"),(dict(ms=80),"较基准上升"),
                        (dict(ms=150,gw_ms=3,gw_loss=0),"出口拥堵"),
                        (dict(ms=150,up=10000),"本机高负载")):
             self.assertIn(term,cb.verdict(s.before,p,p))
@@ -571,12 +613,13 @@ class Watch(unittest.TestCase):
         self.post = stub(smart,"_retest",return_value=self.info)
         self.detect = stub(net_env,"detect",return_value=("online",None))
         self.preview = stub(smart.tune_bridge,"tune",return_value=dict(changes=[],properties=[]))
-        self.write = stub(smart.tune_bridge,"call",return_value=dict(changed=["one"],kinds=["nic"]))
+        self.write = stub(smart.tune_bridge,"call",return_value=dict(changed=["one"],kinds=["tcp"]))
         self.route = stub(cb.live_link,"route",return_value=(2,"10.0.0.1"))
         self.bench = stub(probe,"benchmark",return_value=self.ping)
         self.dns = stub(dns,"query",return_value=20)
         self.rank = stub(dns,"rank",return_value=[])
         self.server = stub(proxy_fix,"current",return_value=None)
+        self.secure = stub(probe,"https_check",return_value=True)
         self.tls = stub(probe,"tls",return_value="ok")
         self.flush = stub(cb,"flush_cache",return_value=True)
         self.events = []
@@ -585,7 +628,7 @@ class Watch(unittest.TestCase):
         self.radio = stub(self.e.meter,"read",return_value=dict(ssid="A",up=1,down=2))
 
     def test_lifecycle_and_read_only(self):
-        self.preview.return_value = dict(changes=[1])
+        self.preview.return_value = dict(changes=[dict(kind="tcp",key="InitialRto")])
         def observe(k,v):
             self.events.append((k,v))
             if k=="state" and v==cb.ACTIVE:
@@ -609,11 +652,11 @@ class Watch(unittest.TestCase):
         self.post.assert_called_once()
         self.write.assert_not_called()
         self.assertTrue(self.e.ready)
-        self.assertTrue(any("已最优" in x["summary_zh"] for x in self.e.journal.stream))
+        self.assertTrue(any("未发现需要" in x["summary_zh"] for x in self.e.journal.stream))
 
     def test_stable_then_changed_and_wake(self):
         self.e.admin = True
-        self.preview.return_value = dict(changes=["EEE"])
+        self.preview.return_value = dict(changes=[dict(kind="tcp",key="InitialRto")])
         self.e._baseline("开始")
         for _ in range(12):
             self.e.tick()
@@ -636,6 +679,37 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.inspect.call_count,4)
         self.assertTrue(all(not c[1]["admin"] for c in self.write.call_args_list))
 
+    def test_whole_session_across_segments(self):
+        self.e._baseline("开始")
+        self.bench.return_value = {probe.TARGET:probe.metrics([5,5,None])}
+        self.e.tick()
+        self.e._baseline("换网")
+        packet = [v for k,v in self.events if k=="dashboard"][-1]
+        self.assertEqual(packet["segment"],2)
+        self.assertEqual(packet["average"]["sent"],20)
+        overall = packet["overall"]
+        self.assertEqual(overall["sent"],43)
+        self.assertEqual(overall["loss"],round(100/43,2))
+        self.assertEqual(overall["ms"],round(2010/42,2))
+        self.assertEqual(self.e.count,0)
+        report = log.build_debug_report(root=self.folder/"logs")
+        self.assertIn("42 / 43",report)
+        self.assertIn("自动保护 0 次",report)
+        self.assertIn("旧版",log.protection_text({"count":5}))
+
+    def test_route_missing_and_failed_flush(self):
+        self.e._baseline("开始")
+        self.flush.return_value = False
+        for _ in range(3):
+            self.e._check_dns(None,10)
+        self.assertEqual(self.e.count,0)
+        self.route.return_value = None
+        self.e.tick()
+        self.assertFalse(self.e.ready)
+        self.assertEqual(self.e.status,"offline")
+        self.bench.assert_not_called()
+        self.write.assert_not_called()
+
     def test_dns_incremental(self):
         self.e.admin = True
         self.write.return_value = dict(changed=["IPv4"],kinds=["dns"])
@@ -653,6 +727,7 @@ class Watch(unittest.TestCase):
         self.rank.assert_called_once()
         self.write.assert_called_once()
         action,params = self.write.call_args
+        self.assertEqual(self.e.count,2)
         self.assertEqual(action,("maintain",))
         self.assertTrue(params["dnsOnly"])
         self.assertFalse(params["admin"])
@@ -699,6 +774,9 @@ class Watch(unittest.TestCase):
         self.session.write_text('{"snapshot":"id","needsAdmin":false}',encoding="utf-8")
         self.write.side_effect = lambda *a,**kw:self.session.unlink() or {"changed":["ProxyEnable"]}
         self.e._finish()
+        self.write.assert_not_called()
+        self.e.stop(restore=True)
+        self.e._finish()
         self.e._finish()
         self.write.assert_called_once_with("restore",admin=False,snapshot="id")
 
@@ -718,7 +796,8 @@ class Watch(unittest.TestCase):
         self.e.tick()
         self.assertTrue(self.e.ready)
         self.assertEqual(self.e.stats.before["ms"],50)
-        self.assertTrue(self.e.stats.series[-1]["mark"])
+        self.assertFalse(self.e.stats.series[-1]["mark"])
+        self.assertEqual(self.e.count,0)
         self.inspect.assert_called_with(self.e._progress,full=True,dns_enabled=True)
         self.write.assert_not_called()
 
@@ -732,6 +811,7 @@ class Watch(unittest.TestCase):
         self.preview.assert_not_called()
         self.write.assert_not_called()
         self.rank.assert_not_called()
+        self.flush.assert_not_called()
         self.assertIn("虚拟",self.e.probe_note)
 
     def test_session_conflict_does_not_restore(self):
@@ -747,7 +827,7 @@ class Watch(unittest.TestCase):
         self.e.admin = True
         self.session.write_text('{"snapshot":"original"}',encoding="utf-8")
         self.write.side_effect = RuntimeError("private-error-details")
-        self.e.stop()
+        self.e.stop(restore=True)
         self.e.run()
         self.assertTrue(self.e.failed)
         self.assertTrue(self.session.exists())
@@ -762,9 +842,9 @@ class Watch(unittest.TestCase):
         self.preview.return_value = dict(changes=[dict(kind="nic",key="EEE")])
         self.e.tick()
         self.e.tick()
-        self.write.assert_called_once()
-        self.assertFalse(self.write.call_args[1]["dnsOnly"])
-        self.assertEqual(self.e.count,1)
+        self.write.assert_not_called()
+        self.assertEqual(self.e.count,0)
+        self.assertFalse(any(p["mark"] for p in self.e.stats.series))
 
 
 
@@ -812,7 +892,7 @@ class ReleaseSafety(unittest.TestCase):
             for arg, op in (("--calm","apply"),("--restore-calm","restore")):
                 self.assertEqual(cli.execute(cli.parser().parse_args(["ap",arg])), "ok")
                 ps.assert_called_with("calm", op=op)
-        self.assertIn("无线", smart._describe(["dc"], {"net":{"medium":"Wi-Fi"}}))
+        self.assertIn("无线", smart._describe(["dc"]))
 
     def test_cc_baseline_cli_and_failure_log(self):
         from core import cc_boost
@@ -881,10 +961,27 @@ class ReleaseSafety(unittest.TestCase):
             with patch.object(cli.bridge,"snapshots",return_value=[]):
                 app = gui_app.Desktop(root,autostart=False)
                 root.withdraw()
+                sample = cb.point({probe.TARGET:probe.metrics([20]*20)},{"medium":"Wi-Fi"},4,{},https=True)
+                packet = cb.Statistics(sample).add(sample,0)
+                app.dashboard(dict(packet,network="test",label="Wi-Fi",overall=packet["average"],
+                                   segment=1,count=0,note="",pending=False,disk_error=False,changed=False))
+                self.assertFalse(app.stop_btn.enabled)
+                self.assertIn("全程",app.extra.cget("text"))
                 app.tools_window()
                 app.tools.withdraw()
                 root.update_idletasks()
                 self.assertTrue(app.tools.winfo_exists())
+                app.engine = Mock()
+                app.guard_cancel = threading.Event()
+                app.stop_monitor()
+                app.engine.stop.assert_called_once_with(restore=False)
+                self.assertTrue(app.guard_cancel.is_set() and app.guard_paused)
+                app.engine = None
+                app.busy = False
+                app.external = True
+                app.guard_cancel.clear()
+                app.pause_guard()
+                self.assertFalse(app.guard_cancel.is_set())
         finally:
             root.destroy()
 

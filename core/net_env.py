@@ -63,7 +63,13 @@ def detect(checks=CHECKS, timeout=3):
             continue
         finally:
             conn.close()
-    return ("portal", redirect or FALLBACK) if suspect else ("offline", None)
+    if suspect:
+        return "portal", redirect or FALLBACK
+    if checks is CHECKS:
+        from . import probe
+        if probe.https_check():
+            return "online", None
+    return "offline", None
 
 
 def connectivity(checks=CHECKS, timeout=3):

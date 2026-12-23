@@ -171,6 +171,36 @@ Assert-Case (@(Get-ChildItem -LiteralPath $folder -Filter '*.lnk').Count -eq 0) 
     Assert-Case ($wifiState.modes.other -eq 'auto' -and $wifiState.modes.manual -eq 'manual' -and
         !$wifiState.modes.gone -and !(Test-Path $calmFile)) 'calm restore and deleted profiles'
 }
+& {
+    # Simulate the real refresh dispatcher, with all system setters mocked.
+    $admin=$true
+    $state=@{restarts=0;nic=11;power=22;tcp=33}
+    function Get-Network { [pscustomobject]@{guid='test';medium='Wi-Fi';profile='p';gateway='g'} }
+    function Get-Plan { New-Op 'nic' 'band' 1; New-Op 'power' 'sleep' 2; New-Op 'tcp' 'rto' 3 }
+    function Read-Current($op,$guid) { $state[$op.kind] }
+    function Set-Operation($op,$guid) { $state[$op.kind]=$op.value }
+    function Get-AdapterById { 'test' }
+    function Restart-NetAdapter { $state.restarts++ }
+    function Test-LocalProxy { $false }
+    $d=@{action='driver';guid='test';profile='p';gateway='g';preset='stable'}
+    $driverFile=Join-Path $TestFolder 'driver_session.json'
+    try { Invoke-Task $d; throw 'missing consent' }
+    catch { if ($_.Exception.Message -notlike '*重启网卡*') { throw } }
+    Assert-Case (!(Test-Path $driverFile) -and $state.restarts -eq 0) 'require restart permission'
+    $request=$d.Clone()
+    $request.action='maintain'
+    $auto=Invoke-Task $request
+    Assert-Case ($state.restarts -eq 0 -and $state.nic -eq 11 -and $state.tcp -eq 3) 'automatic never restarts'
+    $d.acceptRestart=$true
+    $applied=Invoke-Task $d
+    Assert-Case ($state.restarts -eq 1 -and ($applied.kinds -join ',') -eq 'nic,power') 'driver-only scope'
+    $null=Invoke-Task @{action='restore';snapshot=$auto.snapshot}
+    Assert-Case ($state.restarts -eq 1 -and $state.tcp -eq 33 -and $state.nic -eq 1) 'automatic restore isolated'
+    for ($i=0; $i -lt 11; $i++) { $null=Save-Backup 'proxy' '' @((New-Op 'fake' 'a' 1)) }
+    foreach ($i in 1,2) { $null=Invoke-Task @{action='driveroff';snapshot=$applied.snapshot;acceptRestart=$true} }
+    Assert-Case ($state.restarts -eq 2 -and $state.nic -eq 11 -and $state.power -eq 22 -and
+        !(Test-Path $driverFile)) 'driver recovery survives rotation and is idempotent'
+}
 $script:store = @{one=10;two=20}
 function Get-ProxyPlan($shallow) {
     if ($shallow) { New-Op 'user' 'ProxyEnable' 0; return }
@@ -195,7 +225,7 @@ Assert-Case ($script:store.one -eq 10 -and $script:store.two -eq 20) 'restore'
 function Get-Network {
     [pscustomobject]@{guid='mock';medium='Ethernet';profile='test';gateway='gateway';dns=@('10.0.0.1')}
 }
-function Get-Plan { New-Op 'nic' 'one' 11; New-Op 'tcp' 'two' 22 }
+function Get-Plan { New-Op 'nic' 'forbidden' 1; New-Op 'power' 'forbidden' 2; New-Op 'ac' 'one' 11; New-Op 'tcp' 'two' 22 }
 $script:store.IPv4 = 33
 $script:store.ProxyEnable = 1
 $script:applied = @()
@@ -252,6 +282,7 @@ foreach ($id in 'a','b','a') {
     $plan.dnsOnly=($script:plans -eq 2)
     $null=Invoke-Change $plan
 }
+Assert-Case ($script:map['a-nic'] -eq 100 -and $script:map['b-nic'] -eq 200) 'no automatic adapter changes'
 Assert-Case ($script:plans -eq 2) 'DNS-only must not touch drivers'
 $previous = [IO.File]::ReadAllText($sessionFile)
 $script:fail = $true

@@ -36,7 +36,7 @@ def parser():
         if cmd == "activity":
             subcommand.add_argument("--live", action="store_true", help="同时打开 Windows 资源监视器")
         if cmd == "boost":
-            subcommand.add_argument("--watch",action="store_true",help="持续对比与自愈，Ctrl+C 停止并恢复")
+            subcommand.add_argument("--watch",action="store_true",help="持续对比与自愈，Ctrl+C 仅停止监测，另用 restore 恢复设置")
             subcommand.add_argument("--interval",type=int,default=12,help="采样间隔（秒）")
     sub.add_parser("logs",help="本机会话对比")
     sub.add_parser("report",help="预览脱敏诊断报告").add_argument("session_id",nargs="?")
@@ -49,6 +49,7 @@ def parser():
             s.add_argument("--preset", choices=["stable", "balanced", "game"], default="stable")
             s.add_argument("--apply", action="store_true")
             s.add_argument("--accept-game-risk", action="store_true")
+            s.add_argument("--accept-restart",action="store_true",help="允许一次性驱动调整重启网卡，可能短暂断网")
     s = sub.add_parser("ap", help="按 BSSID 锁定更空闲的同名 AP，避开拥挤接入点")
     mode = s.add_mutually_exclusive_group()
     mode.add_argument("--list", action="store_true", help="列出同名 SSID 的可见 AP 并排序（默认）")
@@ -191,10 +192,12 @@ def optimize(a, net):
     show(plan)
     if not a.apply or not plan["changes"]:
         return
+    if any(op["kind"] in ("nic","power") for op in plan["changes"]) and not a.accept_restart:
+        raise ValueError("修改驱动可能重启网卡并短暂断网，确认后附加 --accept-restart")
     target = socket.gethostbyname(a.target)
     before = probe.benchmark(net, target)
     show({"before": before})
-    change = bridge.tune(net, a.preset, True)
+    change = bridge.tune(net, a.preset, True, accept_restart=a.accept_restart)
     show(change)
     for _ in range(8):
         try:
@@ -214,9 +217,10 @@ def watch(interval):
     def notify(kind, value):
         if kind == "dashboard":
             print("\n%s  %s   保护 %d 次" % (time.strftime("%H:%M:%S"),value["network"],value["count"]))
-            for name, key in (("基准","before"),("刚开启","post"),("实时","current"),
-                              ("近 5 分钟","recent"),("持续均值","average")):
+            for name, key in (("本段基准","before"),("本段复测","post"),("实时","current"),
+                              ("近 5 分钟","recent"),("本段均值","average"),("全程均值","overall")):
                 print(name, continuous_boost.describe(value[key]))
+            print(continuous_boost.path_summary(value["current"]))
             print(value["verdict"], flush=True)
         elif kind == "log" and value["category"] != "sample":
             print(telemetry.line(value),flush=True)
@@ -224,15 +228,15 @@ def watch(interval):
             threading.Thread(target=portal_guard.native_notice,args=(kind,value),daemon=True).start()
 
     engine = continuous_boost.ContinuousBoost(notify,interval)
-    print("持续加速 · Ctrl+C 停止并恢复 ·", "管理员自动修复" if engine.admin else "普通权限，仅自动执行免提权保护")
+    print("持续加速 · Ctrl+C 仅停止监测，另用 restore 恢复设置 ·", "管理员自动修复" if engine.admin else "普通权限，仅自动执行免提权保护")
     engine.start()
     wait = threading.Event()
     while engine.thread.is_alive():
         try:
             wait.wait(.3)
         except KeyboardInterrupt:
-            engine.stop()
-            print("正在停止并核对恢复记录…")
+            engine.stop(restore=False)
+            print("正在停止监测并保留恢复记录…")
     if engine.failed:
         raise RuntimeError(engine.outcome)
     return engine.outcome
@@ -253,8 +257,8 @@ def execute(a):
 def _execute(a):
     cmd = a.cmd
     if cmd == "logs":
-        return "\n\n".join("%s  %s  %s 秒  保护 %s 次\n%s\n%s" % (
-            r["session_id"],r["network"],r["duration"],r["count"],telemetry.comparison_text(r),r["verdict"])
+        return "\n\n".join("%s  %s  %s 秒  %s\n%s\n%s" % (
+            r["session_id"],r["network"],r["duration"],telemetry.protection_text(r),telemetry.comparison_text(r),r["verdict"])
             for r in telemetry.history()) or "暂无会话记录。"
     if cmd == "report":
         return telemetry.build_debug_report(a.session_id)
@@ -321,7 +325,9 @@ def _execute(a):
         if a.pmtu:
             return probe.pmtu(a.target, net)
         samples = probe.benchmark(net, a.target)
-        report = dict(network=net, ping=samples, advice=probe.diagnose(samples),
+        secure = probe.https_check()
+        report = dict(network=net, ping=samples, https=secure,
+                      advice=probe.diagnose(samples, a.target, probe.gateway_for(net), secure),
                       connectivity=net_env.connectivity(), proxy=proxy_report())
         for key, fn in [("activity", probe.activity), ("dns", lambda: dns_boost.rank(net)),
                         ("wifi", lambda: wifi_scan.scan(net))]:

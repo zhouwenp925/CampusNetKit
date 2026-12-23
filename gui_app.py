@@ -94,7 +94,7 @@ class Desktop:
         self.downloading = False
         self.updating = False
         self.update_view = None
-        self.guard_running = self.external = False
+        self.guard_running = self.external = self.guard_paused = False
         self.guard_cancel = None
         self.guard_on = tk.BooleanVar(root, True)
         self.dns_on = tk.BooleanVar(root, True)
@@ -259,7 +259,8 @@ class Desktop:
         self.login_btn = self.button(info,642,0,136,36,"打开登录页",self.login,"globe","warning")
         self.login_btn.place_forget()
         self.place(tk.Frame(info,bg=EDGE),15,40,760,1)
-        self.pulse = self.place(self.label(info,"",15,BLUE,True),15,46,758,38)
+        self.pulse = self.place(self.label(info,"",15,BLUE,True),15,42,758,27)
+        self.path_note = self.place(self.label(info,"",12,MUTED),15,69,758,19)
         self.update_pulse({})
 
         panel = self.card(22,181,808,100)
@@ -276,18 +277,18 @@ class Desktop:
         self.elevate_btn = self.button(panel,620,32,157,39,"提权自动修复",self.elevate,"shield","lite",13)
         self.summary = self.place(self.label(panel,"",13,MUTED,anchor="center"),158,57,458,24)
         self.bar = ttk.Progressbar(panel,style="Cnk.Horizontal.TProgressbar",maximum=100)
-        self.summary.config(text="已有加密备份，仍可恢复默认" if self.session else "先测 20 包，再按需调整。网卡调整可能短暂断网")
+        self.summary.config(text="已有加密备份，可点「恢复设置」" if self.session else "同条件复测 · 自动模式不会重启网卡")
 
         card = self.card(22,292,808,146)
         self.columns = []
-        for i,title in enumerate(("开启前基准","当前实时","持续至今均值")):
+        for i,title in enumerate(("本段基准","当前实时","本段均值")):
             x = 18+261*i
             if i:
                 self.place(tk.Frame(card,bg=EDGE),x-17,6,1,79)
             self.place(self.label(card,title,14,MUTED,True),x,1,144,21)
             change = self.place(self.label(card,"",13,MUTED,True,anchor="e"),x+132,1,90,21)
             latency = self.place(self.label(card,"—",24,BLUE if i==1 else INK,True),x,22,234,36)
-            details = self.place(self.label(card,"丢包 —    DNS —",13,MUTED),x,59,236,23)
+            details = self.place(self.label(card,"抖动 —   丢包 —   DNS —",12,MUTED),x,59,236,23)
             self.columns.append((latency,details,change))
         self.place(tk.Frame(card,bg=EDGE),15,89,760,1)
         self.detail = self.place(self.label(card,"开启后自动对比。延迟、丢包和 DNS 耗时越低越好。",14,INK,True),
@@ -308,10 +309,11 @@ class Desktop:
         self.drawer.configure(state="disabled")
         self.draw_chart()
         self.extra = self.place(self.label(r,"保持窗口运行即可持续检测，最小化后也能工作。",13,MUTED,anchor="center"),15,656,820,29)
-        self.stop_btn = self.button(r,22,693,202,49,"恢复默认",self.restore,"restore","plain",15)
-        self.recheck = self.button(r,232,693,185,49,"立即复测 20 包",self.retest,"refresh","plain")
-        self.expand = self.button(r,425,693,189,49,"展开实时日志",self.toggle_drawer,mode="plain")
-        self.button(r,622,693,208,49,"日志与历史对比",self.open_logs,mode="main",size=15)
+        self.stop_btn = self.button(r,22,693,132,49,"停止监测",self.stop_monitor,mode="warning")
+        self.restore_btn = self.button(r,162,693,136,49,"恢复设置",self.restore,"restore","plain")
+        self.recheck = self.button(r,306,693,163,49,"复测 20 包",self.retest,"refresh","plain")
+        self.expand = self.button(r,477,693,162,49,"展开实时日志",self.toggle_drawer,mode="plain")
+        self.button(r,647,693,183,49,"日志与历史对比",self.open_logs,mode="main",size=15)
         self.sync_primary()
         self.heartbeat()
 
@@ -319,9 +321,8 @@ class Desktop:
         self.session = smart.SESSION.exists()
         active = self.engine is not None
         self.primary.enabled = not self.busy and not active
-        self.stop_btn.enabled = (active or self.session) and not self.busy
-        self.stop_btn.caption = "停止并恢复默认" if active else "一键恢复默认"
-        self.stop_btn.mode = "warning" if active else "plain"
+        self.stop_btn.enabled = active and not self.busy
+        self.restore_btn.enabled = self.session and not active and not self.busy
         self.recheck.enabled = not self.busy and (not active or self.engine.state==continuous.ACTIVE)
         self.elevate_btn.enabled = not self.admin and not self.busy
         self.permission.configure(text="管理员 · 自动修复" if self.admin else "普通权限 · 基础保护",
@@ -329,7 +330,7 @@ class Desktop:
         if self.admin:
             self.elevate_btn.place_forget()
             self.place(self.permission,615,18,164,37)
-        for b in self.primary,self.recheck,self.stop_btn,self.elevate_btn:
+        for b in self.primary,self.recheck,self.stop_btn,self.restore_btn,self.elevate_btn:
             b.draw()
         for chk in self.checks:
             chk.configure(state="disabled" if active or self.busy else "normal")
@@ -346,7 +347,7 @@ class Desktop:
         e = self.engine
         if e and e.state==continuous.ACTIVE and not self.busy:
             seconds = int(time.monotonic()-e.journal.start)
-            self.badge.configure(text="●  持续加速优化中  ·  %02d 分 %02d 秒  ·  自动保护 %d 次" %
+            self.badge.configure(text="●  持续监测中  ·  %02d 分 %02d 秒  ·  自动保护 %d 次" %
                                  (seconds//60,seconds%60,e.count),
                                  bg="#e2f8ee" if seconds%2 else "#d7f5e7",fg=GREEN)
         self.root.after(900,self.heartbeat)
@@ -366,6 +367,7 @@ class Desktop:
             self.login_btn.place_forget()
 
     def update_pulse(self,p):
+        self.path_note.configure(text=continuous.path_summary(p) if p else "")
         self.pulse.configure(text="%s     |     ↑ %s    ↓ %s KiB/s" % (
             continuous.describe(p).replace(" · ","     |     "),fmt(p.get("up")),fmt(p.get("down"))))
         if self.state!="portal":
@@ -376,19 +378,22 @@ class Desktop:
         old = self.packet.get("series",[])
         self.packet = data
         self.name.config(text=data["network"]+"   ·   "+data["label"])
+        self.sync_primary()
         self.update_pulse(data["current"])
         for i,key in enumerate(("before","current","average")):
             p = data[key]
             ms,info,diff = self.columns[i]
             ms.config(text=fmt(p.get("ms")," ms"))
-            info.config(text="丢包 %s     DNS %s" % (fmt(p.get("loss"),"%"),fmt(p.get("dns")," ms")))
+            info.config(text="抖动 %s   丢包 %s   DNS %s" % (
+                fmt(p.get("jitter"),"ms"),fmt(p.get("loss"),"%"),fmt(p.get("dns"),"ms")))
             rate = continuous.delta(data["before"].get("ms"),p.get("ms"))
             if i:
                 diff.configure(text="" if rate is None else ("%+.1f%%" % rate),
                                fg=MUTED if not rate else GREEN if rate<0 else RED)
         self.detail.configure(text=data["verdict"],fg=INK)
-        self.extra.configure(text="刚开启  %s    ｜    近 5 分钟  %s" % (
-            continuous.describe(data["post"]),continuous.describe(data["recent"])))
+        self.extra.configure(text="本段复测 %s   ｜   全程 %d 段 · %s   ｜   近 5 分钟 %s" % (
+            fmt(data["post"].get("ms")," ms"),data["segment"],continuous.describe(data["overall"]),
+            fmt(data["recent"].get("ms")," ms")))
         self.elevate_btn.mode = "warning" if data["pending"] else "lite"
         self.elevate_btn.draw()
         if data["disk_error"]:
@@ -462,7 +467,7 @@ class Desktop:
         self.stream.append(event)
         w = self.drawer
         w.configure(state="normal")
-        tag = "repair" if event["category"] in ("self_heal","auto_optimize") else event["level"]
+        tag = "repair" if event["data"].get("protected") else event["level"]
         w.insert("end",telemetry.line(event)+"\n",tag)
         if int(w.index("end-1c").split(".")[0])>250:
             w.delete("1.0","2.0")
@@ -539,7 +544,8 @@ class Desktop:
             self.show_state(info["status"],info["url"])
             self.name.config(text=(radio.get("ssid") or info["net"].get("profile") or
                                    info["net"].get("alias") or "当前网络")+"  ·  "+info["label"])
-            p = continuous.point(info["ping"],info["net"],(smart.current_dns(info) or {}).get("median_ms"),radio)
+            p = continuous.point(info["ping"],info["net"],(smart.current_dns(info) or {}).get("median_ms"),
+                                 radio,info["status"],info.get("https"))
             self.update_pulse(p)
             if not preserve and full:
                 self.summary.configure(text="本次 20 包 · "+continuous.describe(p),fg=INK)
@@ -548,7 +554,11 @@ class Desktop:
         self.async_task(job,done,done)
 
     def perform(self):
-        if self.busy or self.engine or self.updating:
+        if self.busy or self.engine or self.updating or self.closing:
+            return
+        if self.opening:
+            self.summary.config(text="等待当前检测完成，再建立独立基准…",fg=BLUE)
+            self.root.after(250,self.perform)
             return
         self.generation += 1
         self.opening = False
@@ -567,6 +577,8 @@ class Desktop:
         self.detail.config(text="正在建立本次比较基准，请稍候。",fg=INK)
         self.extra.configure(text="")
         self.badge.configure(text="正在开启持续加速…",fg=BLUE,bg=PALE)
+        if self.guard_on.get() and not self.external:
+            self.guard_label.config(text="●  掉线保护已开启",fg=GREEN)
         self.engine = continuous.ContinuousBoost(lambda k,v:self.post(self.on_watch,k,v),
                                                 dns_enabled=self.dns_on.get(),guard=self.guard_on.get())
         self.sync_primary()
@@ -605,6 +617,7 @@ class Desktop:
         elif event=="dashboard":
             self.dashboard(value)
         elif event=="finished":
+            self.pause_guard()
             failed = self.engine.failed
             self.engine = None
             self.busy = False
@@ -617,16 +630,35 @@ class Desktop:
                 self.exit_after = False
                 self.error(value)
 
-    def restore(self):
-        if self.busy or self.updating:
+    def stop_monitor(self):
+        if self.busy or self.updating or not self.engine:
             return
         self.busy = True
         self.sync_primary()
-        self.summary.config(text="等待当前探针结束，正在核对加密备份…",fg=AMBER)
-        if self.engine:
-            self.badge.config(text="正在停止并恢复…",fg=AMBER)
-            self.engine.stop(authorize_restore=not self.exit_after)
+        self.badge.config(text="等待本轮采样结束…",fg=AMBER)
+        self.summary.config(text="仅停止监测，保留设置和恢复记录",fg=AMBER)
+        self.pause_guard()
+        self.engine.stop(restore=False)
+
+    def pause_guard(self):
+        # Do not let the desktop keeper resume as soon as the session releases its lock.
+        if not self.external and self.guard_on.get():
+            self.guard_paused = True
+            if self.guard_cancel:
+                self.guard_cancel.set()
+            self.dismiss()
+            self.guard_label.config(text="保护已暂停",fg=MUTED)
+
+    def restore(self):
+        if self.busy or self.updating or self.engine or not smart.SESSION.exists():
             return
+        if not messagebox.askokcancel("恢复自动调整的设置？",
+                "将恢复首次自动调整前的设置。旧版记录若包含驱动参数，恢复时可能重启网卡并短暂断网。"
+                "单独的网卡调优需在高级工具中恢复。",parent=self.root):
+            return
+        self.busy = True
+        self.sync_primary()
+        self.summary.config(text="正在核对加密备份…",fg=AMBER)
 
         def job():
             with launcher.exclusive(continuous.LEASE):
@@ -728,7 +760,7 @@ class Desktop:
         self.post(self.on_guard, event, value)
 
     def on_guard(self, event, value):
-        if self.engine or not self.guard_on.get():
+        if self.engine or self.guard_paused or not self.guard_on.get():
             return
         if event == "portal":
             self.show_notice(value)
@@ -745,6 +777,7 @@ class Desktop:
                     self.refresh()
 
     def start_guard(self):
+        self.guard_paused = False
         if self.guard_running:
             return
         cancel = self.guard_cancel = threading.Event()
@@ -755,6 +788,8 @@ class Desktop:
             self.guard_running = False
             if self.standalone:
                 self.close()
+                return
+            if self.guard_paused:
                 return
             if cancel.is_set() and self.guard_on.get():
                 self.start_guard()
@@ -800,7 +835,7 @@ class Desktop:
             return
         if self.engine:
             self.exit_after = True
-            self.restore()
+            self.stop_monitor()
             return
         self.closing = True
         if self.guard_cancel:
@@ -911,7 +946,7 @@ class Desktop:
         output = self.place(tk.Text(win, font=self.font(14), wrap="word", bg=BG, fg=INK,
                                     relief="flat", padx=self.p(14), pady=self.p(12), spacing3=self.p(6)),
                             25,276,566,140)
-        self.place(self.label(win,"历史快照",16,INK,True),25,431,556,32)
+        self.place(self.label(win,"历史快照",16,INK,True),25,431,325,32)
         picker = self.place(ttk.Combobox(win, state="readonly", font=self.font(14)),25,472,376,39)
         self.place(self.label(win,"恢复指定快照只涉及该次记录的设置。撤销智能加速请优先使用主界面的恢复按钮。",
                                13,MUTED,wraplength=self.p(550),justify="left"),25,529,563,55)
@@ -935,8 +970,10 @@ class Desktop:
             picker.current(0)
             actions[0].caption = "关闭游戏模式" if smart.GAME.exists() else "开启游戏模式"
             actions[0].draw()
+            actions[5].caption = "恢复网卡驱动设置" if smart.DRIVER.exists() else "一次性网卡调优"
+            actions[5].draw()
 
-        def task(job, write_settings=False):
+        def task(job, write_settings=False, refresh_after=True):
             if self.busy:
                 return self.error("请先等待当前操作完成。")
             if write_settings and self.engine:
@@ -953,7 +990,8 @@ class Desktop:
                 if write_settings:
                     self.busy = False
                     self.sync_primary()
-                    self.refresh()
+                    if refresh_after:
+                        self.refresh()
                 if win.winfo_exists():
                     write(result)
                     for btn in actions:
@@ -962,6 +1000,19 @@ class Desktop:
                     history()
 
             self.async_task(job,done,done,durable=write_settings)
+
+        def driver():
+            if self.engine:
+                return self.error("请先停止监测。")
+            restore = smart.DRIVER.exists()
+            prompt = ("恢复之前单独调整的网卡驱动参数。" if restore else
+                      "按稳定预设单独调整当前实体网卡驱动，可能影响频段偏好、漫游或节能。退出后仍保留，可在此恢复。")
+            if messagebox.askokcancel("确认允许重启网卡？", prompt+
+                    "\n应用与恢复均可能短暂断网。请先结束通话、游戏及远程连接。",parent=win):
+                def change():
+                    with launcher.exclusive(continuous.LEASE):
+                        return smart.toggle_driver(restore)
+                task(change,True)
 
         def game():
             if smart.GAME.exists() or messagebox.askyesno(
@@ -976,6 +1027,11 @@ class Desktop:
                 return
             job = wifi_pin.restore_calm if restore else wifi_pin.calm_others
             task(lambda: job()["message"], True)
+
+        def request_scan():
+            if self.engine or self.opening:
+                return write("主动扫描会干扰测速。请先停止监测并等待检测完成。")
+            task(scan, True, refresh_after=False)
 
         def scan():
             try:
@@ -1019,16 +1075,17 @@ class Desktop:
                     return "已恢复所选快照中的设置。"
                 task(recover,True)
 
-        for i,(caption,fn) in enumerate((("游戏模式",game),("无线信道与热点",lambda:task(scan)),
+        for i,(caption,fn) in enumerate((("游戏模式",game),("无线信道与热点",request_scan),
                                          ("后台占网排查",lambda:task(activity)),("路径 MTU 探测",lambda:task(mtu)),
                                          ("创建桌面快捷方式",lambda:task(shortcut,True)),
-                                         ("刷新历史快照",history))):
+                                         ("一次性网卡调优",driver))):
             actions.append(self.button(win,24+i%3*192,96+i//3*55,184,45,caption,fn))
         card = self.place(tk.Frame(win, bg=BG), 24, 207, 568, 59)
         self.place(self.label(card, "防自动跳网", 15, INK, True), 12, 3, 168, 28)
         self.place(self.label(card, "仅 Wi-Fi 可开启", 12, MUTED), 12, 30, 168, 23)
         actions.append(self.button(card, 192, 7, 146, 44, "一键开启", lambda: calm(False)))
         actions.append(self.button(card, 346, 7, 214, 44, "恢复其它 Wi-Fi 自动连接", lambda: calm(True)))
+        actions.append(self.button(win,414,426,176,36,"刷新历史快照",history,mode="plain"))
         actions.append(self.button(win,412,470,180,43,"恢复所选快照",restore,mode="plain"))
         history()
         write("选择上方工具查看结果。\n\n游戏模式独立保存，需在此单独关闭。路径探测仅测量，不会更改系统设置。")

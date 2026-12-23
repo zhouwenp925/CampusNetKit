@@ -52,9 +52,18 @@ def rollback(name=None):
     return call("rollback", admin=True, name=selected)
 
 
-def tune(env, preset, apply=False):
+def tune(env, preset, apply=False, *, automatic=False, accept_restart=False):
     return call("tune" if apply else "preview", admin=apply,
-                guid=env["guid"], profile=env["profile"], gateway=env["gateway"], preset=preset)
+                guid=env["guid"], profile=env["profile"], gateway=env["gateway"], preset=preset,
+                automatic=automatic, acceptRestart=accept_restart)
+
+
+def automatic_plan(net, preset):
+    if net["medium"] == "Hotspot/Other":
+        return {}
+    plan = tune(net, preset, automatic=True)
+    return dict(plan, changes=[op for op in plan.get("changes", [])
+                               if isinstance(op, dict) and op.get("kind") in ("tcp","ac","dc")])
 
 
 def experiment(action, op, **params):

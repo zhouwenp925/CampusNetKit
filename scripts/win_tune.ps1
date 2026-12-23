@@ -391,13 +391,13 @@ function Save-Backup($action,$guid,$ops) {
     [IO.File]::Move($path+'.tmp',$path)
     $null = Read-Backup $name
     Get-ChildItem -LiteralPath $folder -File -Filter '*.json' |
-        Where-Object BaseName -Match '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|driver|rollback|cc|qos|calm)$' |
+        Where-Object BaseName -Match '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|driver|rollback|cc|qos|calm|aptrial)$' |
         Sort-Object Name -Descending | Select-Object -Skip 10 | ForEach-Object {Remove-Item -LiteralPath $_.FullName}
     $name
 }
 
 function Read-Backup($name,$embedded=$null) {
-    if ($name -notmatch '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|driver|rollback|cc|qos|calm)$') { throw '快照名无效' }
+    if ($name -notmatch '^\d{8}-\d{6}-\d{7}-(tune|proxy|fuse|dns|links|smart|game|driver|rollback|cc|qos|calm|aptrial)$') { throw '快照名无效' }
     Add-Type -AssemblyName System.Security
     if (!$embedded) {
         $doc = [IO.File]::ReadAllText((Join-Path $folder ($name+'.json')),$utf) | ConvertFrom-Json
@@ -526,7 +526,7 @@ function Invoke-Change($q) {
             })
         }
         'rollback' {
-            if ($q.name -match '-(cc|qos|calm|driver)$') { throw '请使用对应的专用恢复命令' }
+            if ($q.name -match '-(cc|qos|calm|driver|aptrial)$') { throw '请使用对应的专用恢复命令' }
             $backup = Read-Backup $q.name
             $guid = $backup.guid
             $ops = @($backup.ops)
@@ -966,6 +966,36 @@ function Invoke-Calm($q) {
     @{changed=$done;message=$message}
 }
 
+# Only the original association is persisted. No profile XML or credentials.
+function Invoke-ApTrial($q) {
+    $path = Join-Path (Split-Path $folder -Parent) 'aptrial_session.json'
+    $prior = Read-Special $path 'aptrial'
+    if ($q.op -eq 'save') {
+        if ($prior) { throw '已有待恢复的无线接入点快照' }
+        $v = $q.origin
+        if (!$v.profile -or !$v.ssid -or $v.bssid -notmatch '^([0-9a-f]{2}:){5}[0-9a-f]{2}$') {
+            throw '接入点信息不完整'
+        }
+        $net = Get-Network
+        if ($net.medium -ne 'Wi-Fi' -or $net.guid -ne $q.guid -or $net.gateway -ne $q.gateway) {
+            throw '当前无线网络已变化'
+        }
+        $value = @{profile=[string]$v.profile;ssid=[string]$v.ssid;bssid=[string]$v.bssid}
+        $id = Save-Backup 'aptrial' $q.guid @((New-Op 'aptrial' 'association' $value))
+        Save-Session $path $id
+        return @{snapshot=$id}
+    }
+    if (!$prior) { return @{snapshot=$null} }
+    if ($q.op -eq 'load') {
+        return @{snapshot=$prior.id;guid=$prior.guid;origin=$prior.ops[0].value}
+    }
+    if ($q.op -eq 'clear' -and $q.snapshot -eq $prior.id) {
+        [IO.File]::Delete($path)
+        return @{cleared=$true}
+    }
+    throw '接入点快照已变化'
+}
+
 function Invoke-Task($q) {
     switch ($q.action) {
         'network' { return Get-Network }
@@ -980,7 +1010,7 @@ function Invoke-Task($q) {
         'qos' { if ($q.op -eq 'status') { return Invoke-Qos $q } }
         'cc' { if ($q.op -eq 'status') { return Invoke-CC $q } }
     }
-    if (!$admin -and $q.action -notin 'fuse','links','protect','calm') {
+    if (!$admin -and $q.action -notin 'fuse','links','protect','calm','aptrial') {
         if ($q.action -ne 'restore') { throw '需要管理员权限' }
         $q | Add-Member -NotePropertyName userOnly -NotePropertyValue $true -Force
     }
@@ -992,6 +1022,7 @@ function Invoke-Task($q) {
             'cc' { return Invoke-CC $q }
             'qos' { return Invoke-Qos $q }
             'calm' { return Invoke-Calm $q }
+            'aptrial' { return Invoke-ApTrial $q }
             default { return Invoke-Change $q }
         }
     } finally { $lock.Dispose() }

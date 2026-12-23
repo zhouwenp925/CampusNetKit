@@ -9,7 +9,7 @@ import platform
 import threading
 import time
 
-from . import DATA, dns_boost, launcher, live_link, net_env, portal_guard, probe, proxy_fix
+from . import DATA, dns_boost, launcher, link_quality, live_link, net_env, portal_guard, probe, proxy_fix
 from . import smart_boost as smart, telemetry, tune_bridge
 from .telemetry import fmt
 
@@ -23,30 +23,25 @@ def is_admin():
     return os.name == "nt" and bool(ctypes.windll.shell32.IsUserAnAdmin())
 
 
-def flush_cache():
-    return os.name == "nt" and bool(ctypes.windll.dnsapi.DnsFlushResolverCache())
+def web_result(data):
+    return {k:data.get(k) for k in ("https","https_ms","https_attempts")}
 
 
-def point(ping, net, dns, radio, status="online", https=None):
-    ext = ping.get(probe.TARGET, {})
-    other = ping.get(probe.SECONDARY, {})
-    virtual = net.get("medium") == "Hotspot/Other"
-    local = (net.get("physical") or {}) if virtual else net
-    gateway = local.get("gateway")
-    gw = ping.get(gateway, {}) if gateway not in (probe.TARGET,probe.SECONDARY) else {}
-    return dict(ms=ext.get("avg_ms"), loss=ext.get("loss_pct"), jitter=ext.get("jitter_ms"),
-                sent=ext.get("sent",0), received=ext.get("received",0),
-                other_ms=other.get("avg_ms"), other_loss=other.get("loss_pct"),
-                other_sent=other.get("sent",0), other_received=other.get("received",0),
-                gw_ms=gw.get("avg_ms"), gw_loss=gw.get("loss_pct"), dns=dns, status=status,
-                gw_sent=gw.get("sent",0), gw_received=gw.get("received",0),
-                https=https, virtual=virtual, physical=local.get("medium"),
-                **{k:radio.get(k) for k in ("dbm","link","up","down")})
+def point(ping, net, dns, radio, status="online", https=None, https_ms=None, https_attempts=None):
+    return dict(probe.path_metrics(ping,net), dns=dns, status=status, https=https, https_ms=https_ms,
+                https_attempts=https_attempts,
+                **{k:radio.get(k) for k in ("dbm","link","up","down","ap")})
 
 
 def path_summary(p):
     link = p.get("physical") or "实体链路未知"
+    if p.get("ap"):
+        link += " AP%d" % p["ap"]
     https = {True:"可达",False:"未通过",None:"—"}[p.get("https")]
+    if p.get("https_ms") is not None and p.get("https"):
+        if len(p.get("https_attempts") or [])>1:
+            https = "备站可达，总计"
+        https += " " + fmt(p["https_ms"]," ms")
     return "%s网关 %s / 丢包 %s · 备用测点 %s / 丢包 %s · HTTPS %s" % (
         link+" " if p.get("physical") else "实体", fmt(p.get("gw_ms")," ms"),fmt(p.get("gw_loss"),"%"),
         fmt(p.get("other_ms")," ms"),fmt(p.get("other_loss"),"%"),https)
@@ -64,6 +59,14 @@ def delta(before, current):
 def verdict(before, mean, current):
     if current.get("status", "online") != "online":
         return "等待登录或网络恢复，暂不判断加速效果"
+    if link_quality.shared_slowdown(current):
+        return link_quality.advice(current)
+    if current.get("https") is False:
+        return "HTTPS 探测未通过 · 请核对网页、认证和代理状态，不能单凭 Ping 判断"
+    if current.get("https") and len(current.get("https_attempts") or [])>1:
+        return "首个 HTTPS 站点未通过，备用站点可达 · 总耗时含重试，请核对实际应用"
+    if current.get("https") and (current.get("https_ms") or 0)>=1500:
+        return "HTTPS 响应较慢 · 单站耗时含解析、握手和响应等待，建议对比实际使用的网站"
     base, now, avg = before.get("ms"), current.get("ms"), mean.get("ms")
     if current.get("https") and (current.get("loss") or 0) >= 10 and current.get("other_loss") == 0:
         return "主测点丢包，备用测点和 HTTPS 正常，不能据此判定断网"
@@ -89,6 +92,8 @@ def verdict(before, mean, current):
         return "延迟或丢包较基准上升 · 建议复测后核对本段操作记录"
     if avg <= base - max(3,base*.15) and loss_change <= 0:
         return "本段均值下降 · 丢包未增加，仍需排除自然波动"
+    if (mean.get("loss") or 0) >= 5:
+        return "本段持续有探测丢包 · 结合网关、备用测点与 HTTPS 排查"
     return "持续稳定 · 暂无明显改善或退化"
 
 
@@ -147,8 +152,13 @@ class Statistics:
         for _,sample in self.window:
             recent.add(sample)
         recent = recent.result()
+        conclusion = verdict(self.before,average,p)
+        affected = sum(link_quality.shared_slowdown(q) for _,q in self.window)
+        if (affected >= 3 and affected*4 >= len(self.window) and p.get("status","online")=="online"):
+            conclusion = "近 5 分钟 %d/%d 轮网关与外网同时波动 · %s" % (
+                affected,len(self.window),link_quality.advice(p).split(" · ")[-1])
         return dict(before=self.before,post=self.post,current=p,average=average,recent=recent,
-                    series=list(self.series),verdict=verdict(self.before,average,p))
+                    series=list(self.series),verdict=conclusion)
 
 
 def chart_points(series, baseline, width, height, slots=50):
@@ -192,6 +202,8 @@ class ContinuousBoost:
         self.count, self.mark, self.heavy = 0,False,False
         self.ready, self.last, self.route = False,None,None
         self.bad_dns, self.cooldown = 0,0
+        self.dns_primary = None
+        self.unstable = False
         self.outcome, self.failed = "",False
         self.next_sample = 0
 
@@ -240,7 +252,6 @@ class ContinuousBoost:
             self.reminder.update(status,url)
         if status != "online":
             self.breaker.failures = 0
-        if status == "portal":
             self.bad_dns = 0
 
     def _record(self, p):
@@ -269,7 +280,9 @@ class ContinuousBoost:
                    and r["received"]==len(dns_boost.DOMAINS) and r["median_ms"] is not None]
         best = min(options,default=None)
         virtual = info["net"]["medium"] == "Hotspot/Other"
+        control = probe.path_metrics(info.get("ping",{}),info["net"])
         decision = ("虚拟接口，保留设置" if virtual else "未开启 DNS 优选" if not self.dns_enabled else
+                    "链路波动或对照不足，跳过 DNS 优选" if not link_quality.usable_for_dns(control) else
                     "满足切换条件" if plan["servers"] else "无可靠收益，保留当前 DNS")
         self.journal.log("decision_trace",reason+" · "+decision,dict(
             admin=self.admin, preset=plan["preset"], properties=preview.get("properties",[]),
@@ -349,11 +362,13 @@ class ContinuousBoost:
         self.segment += 1
         self.pending = self.ready = False
         self.bad_dns, self.cooldown, self.breaker.failures = 0,0,0
+        self.dns_primary = None
+        self.unstable = False
         meta = dict(system=platform.platform(),admin=self.admin,adapter=self.net.get("alias"),
                     guid_suffix=self.net.get("guid","")[-6:],network=self.network,medium=self.label,
                     active_scan=False,proxy=info["proxy"],
                     physical=(self.net.get("physical") or {}).get("medium"),
-                    dbm=self.link.get("dbm"),link=self.link.get("link"),interval=self.interval)
+                    dbm=self.link.get("dbm"),link=self.link.get("link"),ap=self.link.get("ap"),interval=self.interval)
         self.journal.log("session_start" if first else "network",reason+" · "+self.network,meta,
                          network=self.network,before={},post={},average={},overall=self.overall.result(),segment=self.segment,verdict="正在检测")
         self._status(info["status"],info["url"])
@@ -365,10 +380,10 @@ class ContinuousBoost:
             self._sample(point({},self.net,None,self.link,self.status))
             return
         self.ready = True
-        before = point(info["ping"],self.net,(smart.current_dns(info) or {}).get("median_ms"),self.link,https=info.get("https"))
+        before = point(info["ping"],self.net,(smart.current_dns(info) or {}).get("median_ms"),self.link,**web_result(info))
         self.stats.before = before
         self.journal.log("baseline_probe","本段基准 20 包 · "+describe(before),
-                         dict(ping=info["ping"],dns=info["dns"],https=before["https"]),before=before)
+                         dict(ping=info["ping"],dns=info["dns"],**web_result(before)),before=before)
         self._progress(40,"正在核对网卡、DNS 和代理状态")
         applied = False
         try:
@@ -401,46 +416,64 @@ class ContinuousBoost:
             self.ready = False
             self.journal.log("post_probe","复测期间网络发生变化，下一轮重新建立基准",level="warning")
             return
+        if latest.get("ap") and self.link.get("ap") and latest["ap"]!=self.link["ap"]:
+            self.journal.log("post_probe","复测时 Wi-Fi 已漫游，跳过跨接入点对比",level="warning",
+                             before={},verdict="接入点已变化，未对比")
+            self.ready = False
+            self.stats = Statistics()
+            self.link = latest
+            return
         self.link = latest
-        post = point(after["ping"],self.net,(smart.current_dns(after) or {}).get("median_ms"),self.link,https=after.get("https"))
+        post = point(after["ping"],self.net,(smart.current_dns(after) or {}).get("median_ms"),self.link,**web_result(after))
         self.stats.post = post
         rate = delta(before["ms"],post["ms"])
         note = "已应用调整" if applied else "未修改参数，仅反映自然波动"
         packet = self._record(post)
         self.journal.log("post_probe","复测 20 包 · "+describe(post)+" · "+note,
-                         dict(ping=after["ping"],dns=after["dns"],https=post["https"],
-                              latency_change_pct=rate,applied=applied),
+                         dict(ping=after["ping"],dns=after["dns"],latency_change_pct=rate,
+                              applied=applied,**web_result(post)),
                          post=post,average=packet["average"],overall=packet["overall"],verdict=note)
         self._progress(100,note)
 
-    def _check_dns(self, elapsed, now):
-        if (not self.dns_enabled or not self.net.get("dns") or now < self.cooldown or
-                self.net.get("medium") == "Hotspot/Other"):
+    def _check_dns(self, p, ping, now):
+        # Direct UDP bypasses the resolver cache. Flushing it cannot repair a lost UDP answer.
+        primary = next(iter(self.net.get("dns",[])),None)
+        if self.dns_primary != primary:
+            self.bad_dns,self.dns_primary = 0,primary
+        if (not self.dns_enabled or not primary or now < self.cooldown or not p.get("dns_tested")
+                or not link_quality.usable_for_dns(p)):
             self.bad_dns = 0
             return
+        elapsed = p["dns"]
         self.bad_dns = self.bad_dns+1 if elapsed is None or elapsed > 120 else 0
-        if self.bad_dns == 3:
-            ok = flush_cache()
-            self._action("DNS 连续三轮劣化，"+("已刷新本机缓存" if ok else "系统未能刷新缓存"),
-                         {"dns_ms":elapsed},level="info" if ok else "warning",success=ok)
-        elif self.bad_dns > 3:
-            if self.status!="online":
-                self.bad_dns = 3
-                return
-            self.cooldown,self.bad_dns = now+300,0
-            info = dict(status="online",net=self.net,dns=dns_boost.rank(self.net),proxy="独立检测")
-            current = smart.current_dns(info)
-            if current and not current["received"]:
-                # Require all domains and a large margin to the actual 1500 ms timeout.
-                candidates = [r for r in info["dns"] if r["server"] in dns_boost.CANDIDATES
-                              and r["received"]==len(dns_boost.DOMAINS) and r["median_ms"] is not None
-                              and r["median_ms"] <= 100]
-                if candidates:
-                    info["timeout_servers"] = dns_boost.choose(self.net,candidates)
-            if self._apply(info,"刷新后 DNS 仍慢，重新优选",dns_only=True):
-                self._action("已切换到实测更快的 DNS，下一轮验证效果",{"previous_ms":elapsed},success=True)
-            else:
-                self._action("DNS 已重新测速，保留当前设置",success=False)
+        if self.bad_dns < 3:
+            return
+        self.cooldown,self.bad_dns = now+300,0
+        info = dict(status="online",net=self.net,dns=dns_boost.rank(self.net),ping=ping,proxy="独立检测")
+        current = smart.current_dns(info)
+        if current and not current["received"]:
+            candidates = [r for r in info["dns"] if r["server"] in dns_boost.CANDIDATES
+                          and r["received"]==len(dns_boost.DOMAINS) and r["median_ms"] is not None
+                          and r["median_ms"] <= 100]
+            if candidates:
+                info["timeout_servers"] = dns_boost.choose(self.net,candidates)
+        if self._apply(info,"链路平稳且 DNS 连慢三轮，重新优选",dns_only=True):
+            self._action("已切换 DNS，下一轮验证效果",{"previous_ms":elapsed},success=True)
+        else:
+            self._action("DNS 已重新测速，保留当前设置")
+
+    def _maintenance(self,p,ping):
+        shared = link_quality.shared_slowdown(p)
+        if shared and not self.unstable:
+            self.journal.log("decision_trace","网关和外网同时波动，暂停 DNS 优选和代理熔断",
+                             {k:p[k] for k in ("gw_loss","loss","other_loss","gw_ms")},level="warning")
+        self.unstable = shared
+        if shared:
+            self.breaker.failures = self.bad_dns = 0
+            p["proxy"] = "deferred"
+            return
+        p["proxy"] = self._proxy()
+        self._check_dns(p,ping,time.monotonic())
 
     def _proxy(self):
         if not self.guard:
@@ -485,6 +518,12 @@ class ContinuousBoost:
             self._status(status if status=="portal" else "offline",url)
             self._sample(point({},self.net,None,radio,self.status))
             return
+        if radio.get("ap") and self.link.get("ap") and self.link["ap"]!=radio["ap"]:
+            self.journal.log("network_roam","同一 Wi-Fi 的接入点变化 · AP%d → AP%d" % (
+                self.link["ap"],radio["ap"]))
+            self.bad_dns = self.breaker.failures = 0
+        if radio.get("ap"):
+            self.link["ap"] = radio["ap"]
         if radio.get("dns_servers"):
             self.net["dns"] = radio["dns_servers"]
         for key in ("ssid","network_id"):
@@ -495,13 +534,13 @@ class ContinuousBoost:
         self._status(status,url)
         if manual:
             measured = smart.measure_path(self.net)
-            ping,secure = measured["ping"],measured["https"]
+            ping,web = measured["ping"],web_result(measured)
             elapsed = (smart.current_dns(dict(measured,net=self.net)) or {}).get("median_ms")
         else:
             with ThreadPoolExecutor(3) as pool:
                 tests = pool.submit(smart._optional,probe.benchmark,{},self.net,probe.TARGET,3)
                 dns = pool.submit(smart._optional,dns_boost.query,None,primary[0],dns_boost.DOMAINS[0]) if primary else None
-                secure = smart._optional(probe.https_check,None) if status=="online" else None
+                web = smart._optional(probe.https_sample,{}) if status=="online" else {}
                 elapsed = dns.result() if dns else None
                 ping = tests.result()
         if self.cancel.is_set():
@@ -510,11 +549,11 @@ class ContinuousBoost:
             self.ready = False
             self.journal.log("decision_trace","采样中路径改变，已丢弃混合样本")
             return
-        p = point(ping,self.net,elapsed,radio,status,secure)
+        p = point(ping,self.net,elapsed,radio,status,**web)
+        p["dns_tested"] = bool(primary)
         if not manual and status=="online" and route and route==self.route:
             try:
-                p["proxy"] = self._proxy()
-                self._check_dns(elapsed,time.monotonic())
+                self._maintenance(p,ping)
             except Exception as exc:
                 self.journal.error("自动保护未完成，下一轮继续检测",exc)
         if manual:
@@ -525,11 +564,14 @@ class ContinuousBoost:
         status = p["status"]
         packet = self._record(p)
         self.journal.log("sample",STATUS[status]+" · "+describe(p),p,
-                         level="warning" if status!="online" or p.get("loss") else "info",
+                         level="warning" if status!="online" or p.get("loss") or p.get("gw_loss") or p.get("https") is False else "info",
                          average=packet["average"],overall=packet["overall"],verdict=packet["verdict"])
 
     def _finish(self):
         self._state(RESTORING)
+        if self.journal.index.get("verdict") == "正在检测":
+            self.journal.log("decision_trace","末段未完成复测，保留已完成的采样统计",
+                             verdict="已停止，最后一段未完成复测，不能判断该段效果")
         self.outcome = "已停止，保留原有恢复记录" if smart.SESSION.exists() else "已停止，没有需要还原的改动"
         if self.restore and smart.SESSION.exists():
             with launcher.exclusive(smart.LOCK):

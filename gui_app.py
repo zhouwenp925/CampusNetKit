@@ -14,7 +14,7 @@ import sys
 import threading
 
 from core import ROOT, DATA, fetcher, launcher, net_env, portal_guard, probe, smart_boost as smart
-from core import tune_bridge, wifi_scan, wifi_pin
+from core import tune_bridge, wifi_scan, wifi_pin, wifi_trial
 
 try:
     import tkinter as tk
@@ -49,6 +49,8 @@ def enable_dpi():
 
 def friendly(exc):
     msg = str(exc)
+    if isinstance(exc,wifi_trial.TrialError):
+        return msg
     if "部分 Wi-Fi 未能恢复" in msg or "无法确认当前 Wi-Fi" in msg:
         return msg.split(" (PS line")[0]
     if isinstance(exc, FileExistsError):
@@ -545,7 +547,7 @@ class Desktop:
             self.name.config(text=(radio.get("ssid") or info["net"].get("profile") or
                                    info["net"].get("alias") or "当前网络")+"  ·  "+info["label"])
             p = continuous.point(info["ping"],info["net"],(smart.current_dns(info) or {}).get("median_ms"),
-                                 radio,info["status"],info.get("https"))
+                                 radio,info["status"],**continuous.web_result(info))
             self.update_pulse(p)
             if not preserve and full:
                 self.summary.configure(text="本次 20 包 · "+continuous.describe(p),fg=INK)
@@ -941,15 +943,15 @@ class Desktop:
         if self.tools and self.tools.winfo_exists():
             self.tools.lift()
             return
-        win = self.tools = self.window("高级工具", 616, 609)
+        win = self.tools = self.window("高级工具", 616, 645)
         self.place(self.label(win,"按需单独使用。游戏模式可能增加弱网丢包和重传。",14,MUTED),25,56,560,28)
         output = self.place(tk.Text(win, font=self.font(14), wrap="word", bg=BG, fg=INK,
                                     relief="flat", padx=self.p(14), pady=self.p(12), spacing3=self.p(6)),
-                            25,276,566,140)
-        self.place(self.label(win,"历史快照",16,INK,True),25,431,325,32)
-        picker = self.place(ttk.Combobox(win, state="readonly", font=self.font(14)),25,472,376,39)
+                            25,322,566,140)
+        self.place(self.label(win,"历史快照",16,INK,True),25,477,325,32)
+        picker = self.place(ttk.Combobox(win, state="readonly", font=self.font(14)),25,518,376,39)
         self.place(self.label(win,"恢复指定快照只涉及该次记录的设置。撤销智能加速请优先使用主界面的恢复按钮。",
-                               13,MUTED,wraplength=self.p(550),justify="left"),25,529,563,55)
+                               13,MUTED,wraplength=self.p(550),justify="left"),25,572,563,55)
         actions = []
         records = []
 
@@ -972,6 +974,8 @@ class Desktop:
             actions[0].draw()
             actions[5].caption = "恢复网卡驱动设置" if smart.DRIVER.exists() else "一次性网卡调优"
             actions[5].draw()
+            trial_button.caption = "恢复原接入点" if wifi_trial.SESSION.exists() else "Wi-Fi 试换接入点"
+            trial_button.draw()
 
         def task(job, write_settings=False, refresh_after=True):
             if self.busy:
@@ -987,6 +991,13 @@ class Desktop:
                 btn.draw()
 
             def done(result):
+                if job is wifi_trial.prepare and isinstance(result,dict):
+                    if win.winfo_exists() and messagebox.askokcancel(
+                            "确认试换这个接入点？",wifi_trial.prompt(result),default="cancel",parent=win):
+                        write("正在测量原连接，确有波动才试换并复测。请保持窗口开启。")
+                        self.async_task(lambda: wifi_trial.run(result),done,done,durable=True)
+                        return
+                    result = "已取消，未切换连接。"
                 if write_settings:
                     self.busy = False
                     self.sync_primary()
@@ -1000,6 +1011,19 @@ class Desktop:
                     history()
 
             self.async_task(job,done,done,durable=write_settings)
+
+        def trial():
+            if self.engine or self.opening:
+                return write("请先停止监测，等待当前检测完成后再试。")
+            if wifi_trial.SESSION.exists():
+                if messagebox.askokcancel("恢复原 Wi-Fi 接入点？",
+                        "可能短暂断网。原接入点需要仍在覆盖范围内，恢复后会核对实际连接。",
+                        parent=win,default="cancel"):
+                    task(wifi_trial.restore,True)
+            elif messagebox.askokcancel("查找同名接入点？",
+                    "主动扫描可能短暂增加延迟。扫描后会列出候选点，须再次确认才会试换。",
+                    parent=win):
+                task(wifi_trial.prepare,True,refresh_after=False)
 
         def driver():
             if self.engine:
@@ -1085,8 +1109,12 @@ class Desktop:
         self.place(self.label(card, "仅 Wi-Fi 可开启", 12, MUTED), 12, 30, 168, 23)
         actions.append(self.button(card, 192, 7, 146, 44, "一键开启", lambda: calm(False)))
         actions.append(self.button(card, 346, 7, 214, 44, "恢复其它 Wi-Fi 自动连接", lambda: calm(True)))
-        actions.append(self.button(win,414,426,176,36,"刷新历史快照",history,mode="plain"))
-        actions.append(self.button(win,412,470,180,43,"恢复所选快照",restore,mode="plain"))
+        trial_button = self.button(win,24,272,195,41,"Wi-Fi 试换接入点",trial)
+        actions.append(trial_button)
+        self.place(self.label(win,"仅试换一个可信同名热点，可能短暂断网。",13,MUTED),230,274,360,37)
+        win.protocol("WM_DELETE_WINDOW",lambda: self.error("请先等待操作完成。") if self.busy else win.destroy())
+        actions.append(self.button(win,414,472,176,36,"刷新历史快照",history,mode="plain"))
+        actions.append(self.button(win,412,516,180,43,"恢复所选快照",restore,mode="plain"))
         history()
         write("选择上方工具查看结果。\n\n游戏模式独立保存，需在此单独关闭。路径探测仅测量，不会更改系统设置。")
 

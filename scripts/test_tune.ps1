@@ -201,6 +201,25 @@ Assert-Case (@(Get-ChildItem -LiteralPath $folder -Filter '*.lnk').Count -eq 0) 
     Assert-Case ($state.restarts -eq 2 -and $state.nic -eq 11 -and $state.power -eq 22 -and
         !(Test-Path $driverFile)) 'driver recovery survives rotation and is idempotent'
 }
+& {
+    $admin=$false
+    function Get-Network { [pscustomobject]@{medium='Wi-Fi';guid='wifi';gateway='gateway'} }
+    $q=@{action='aptrial';op='save';guid='wifi';gateway='gateway';
+         origin=@{profile='test';ssid='test';bssid='02:03:04:05:06:07'}}
+    $id=(Invoke-Task $q).snapshot
+    Assert-Case ($id.EndsWith('-aptrial')) 'ap trial backup'
+    try { Invoke-Task $q; throw 'overwritten' }
+    catch { if ($_.Exception.Message -notlike '*待恢复*') { throw } }
+    for ($i=0; $i -lt 11; $i++) { $null=Save-Backup 'proxy' '' @((New-Op 'fake' 'a' 1)) }
+    $saved=Invoke-Task @{action='aptrial';op='load'}
+    Assert-Case ($saved.origin.bssid -eq $q.origin.bssid -and $saved.guid -eq 'wifi') 'AP snapshot survives rotation'
+    $file=Join-Path $TestFolder 'aptrial_session.json'
+    Assert-Case (![IO.File]::ReadAllText($file).Contains($q.origin.bssid)) 'no plaintext AP'
+    try { Invoke-Task @{action='aptrial';op='clear';snapshot='bad'}; throw 'wrong token' }
+    catch { if ($_.Exception.Message -notlike '*已变化*') { throw } }
+    $null=Invoke-Task @{action='aptrial';op='clear';snapshot=$id}
+    Assert-Case (!(Test-Path -LiteralPath $file)) 'clear AP snapshot'
+}
 $script:store = @{one=10;two=20}
 function Get-ProxyPlan($shallow) {
     if ($shallow) { New-Op 'user' 'ProxyEnable' 0; return }

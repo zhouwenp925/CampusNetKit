@@ -59,7 +59,8 @@ def _radio(guid):
         return {}
     try:
         raw = uuid.UUID(guid).bytes_le
-        result = {"ssid":wifi_scan._connected_ssid(api,handle,raw)}
+        ssid,mac = wifi_scan._association(api,handle,raw)
+        result = {"ssid":ssid,"mac":mac}
         size, ptr = D(), c.c_void_p()
         if not api.WlanQueryInterface(handle,raw,0x10000102,None,c.byref(size),c.byref(ptr),None):
             try:
@@ -92,6 +93,7 @@ class LinkMeter:
     def __init__(self):
         self.last = None
         self.physical = None
+        self.ap_ids = {}
 
     def read(self, net):
         if os.name != "nt" or not net.get("index"):
@@ -128,7 +130,14 @@ class LinkMeter:
             pass
         try:
             if net["medium"] == "Wi-Fi":
-                point.update(_radio(guid))
+                radio = _radio(guid)
+                mac = radio.pop("mac",None)
+                if mac:
+                    # The journal gets a session-local ordinal, never a hardware address.
+                    ids = self.ap_ids
+                    if mac in ids or len(ids)<256:
+                        point["ap"] = ids.setdefault(mac,len(ids)+1)
+                point.update(radio)
         except (OSError,ValueError):
             pass
         return point

@@ -105,9 +105,37 @@ def measure(target, count=20):
     return metrics(samples)
 
 
+def https_sample():
+    """Include DNS/TLS and fallback time. Keep per-site attempts separate from ICMP."""
+    started = time.monotonic()
+    attempts = []
+    for host in TLS_HOSTS:
+        mark = time.monotonic()
+        ok = tls(host=host,timeout=2)=="ok"
+        attempts.append(round((time.monotonic()-mark)*1000,1))
+        if ok:
+            break
+    return dict(https=ok,https_ms=round((time.monotonic()-started)*1000,1),https_attempts=attempts)
+
+
 def https_check():
-    """A verified HTTP response over TLS, not just an open TCP socket."""
-    return tls(timeout=2) == "ok"
+    return https_sample()["https"]
+
+
+def path_metrics(ping, net):
+    ext = ping.get(TARGET, {})
+    other = ping.get(SECONDARY, {})
+    virtual = net.get("medium") == "Hotspot/Other"
+    local = (net.get("physical") or {}) if virtual else net
+    gateway = local.get("gateway")
+    gw = ping.get(gateway, {}) if gateway not in (TARGET,SECONDARY) else {}
+    return dict(ms=ext.get("avg_ms"), loss=ext.get("loss_pct"), jitter=ext.get("jitter_ms"),
+                sent=ext.get("sent",0), received=ext.get("received",0),
+                other_ms=other.get("avg_ms"), other_loss=other.get("loss_pct"),
+                other_sent=other.get("sent",0), other_received=other.get("received",0),
+                gw_ms=gw.get("avg_ms"), gw_loss=gw.get("loss_pct"),
+                gw_sent=gw.get("sent",0), gw_received=gw.get("received",0),
+                virtual=virtual, physical=local.get("medium"))
 
 
 def gateway_for(net):

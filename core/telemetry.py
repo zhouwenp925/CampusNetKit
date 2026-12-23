@@ -10,7 +10,7 @@ import time
 import traceback
 import uuid
 
-from . import DATA, atomic
+from . import DATA, atomic, link_quality
 
 ROOT = DATA / "logs"
 MAX_COUNT = 30
@@ -214,9 +214,10 @@ def build_debug_report(session_id=None, root=None):
     row = next((r for r in rows if session_id is None or r["session_id"] == session_id), None)
     if not row:
         return "暂无可用会话记录。"
-    parts = ["# CampusNetKit · 网络诊断", "%s · %s · %s 秒 · %s" %
+    parts = ["# CampusNetKit · 网络诊断", "%s · 末段 %s · %s 秒 · %s" %
              (row["time"], row["network"], row["duration"], protection_text(row)),
              "## 效果对比", comparison_text(row), row["verdict"]]
+    verdict_index = len(parts)-1
     total = row.get("overall")
     if total:
         parts += ["## 全程统计（不含基准，可能跨网络）",
@@ -227,12 +228,34 @@ def build_debug_report(session_id=None, root=None):
                   (fmt(total.get("gw_ms")," ms"),fmt(total.get("gw_loss"),"%"),
                    fmt(total.get("other_ms")," ms"),fmt(total.get("other_loss"),"%"))]
     samples, actions, failures = [], deque(maxlen=30), deque(maxlen=12)
+    evidence = link_quality.Evidence()
+    https_times, completed = [], deque(maxlen=8)
+    start,network,baseline = "", "未知网络", None
+    flushes = writes = retries = 0
+    ended = False
     for e in events(row["session_id"], root):
         cat = e["category"]
         if cat == "sample":
-            samples.append(e["data"].get("ms"))
+            p = e["data"]
+            evidence.add(p)
+            samples.append(p.get("ms"))
+            if p.get("https") and p.get("https_ms") is not None:
+                https_times.append(p["https_ms"])
+                retries += int(len(p.get("https_attempts") or [])>1)
             continue
         data = dict(e["data"])
+        if cat in ("session_start","network"):
+            network,start,baseline = data.get("network","未知网络"),e["ts"][11:19],None
+        elif cat == "baseline_probe":
+            baseline = e["summary_zh"].split(" · ",1)[-1]
+        elif cat == "post_probe" and baseline and data.get("ping"):
+            completed.append("- %s · %s · 基准 %s → %s" % (start,network,baseline,e["summary_zh"]))
+        elif cat == "restore_result":
+            ended = True
+        elif cat == "apply_result" and data.get("changed"):
+            writes += 1
+        elif cat == "self_heal" and data.get("protected") and "已刷新本机缓存" in e["summary_zh"]:
+            flushes += 1
         props = data.pop("properties",[])
         details = json.dumps(data,ensure_ascii=False,separators=(",",":"))
         block = "- %s · %s\n  %s" % (e["ts"][11:19], e["summary_zh"], details)
@@ -244,6 +267,18 @@ def build_debug_report(session_id=None, root=None):
             failures.append(block)
         else:
             actions.append(block)
+    if ended and row.get("verdict") == "正在检测":
+        parts[verdict_index] = "已停止，最后一段未完成复测，无法判断该段效果。"
+    if completed:
+        parts += ["## 最近完成的分段对比", *completed]
+    if evidence.paired or flushes:
+        parts += ["## 卡顿排查（按保留的采样明细）", *evidence.describe()]
+        if flushes:
+            parts.append("旧版保护计数包含 %d 次 DNS 缓存刷新，不能据此认定连接改善。" % flushes)
+        parts.append("明细中记录了 %d 次实际写入设置的操作。" % writes)
+    if https_times:
+        parts += ["HTTPS 成功请求耗时（含解析、握手，其中 %d / %d 轮重试了备用站点）" % (retries,len(https_times)),
+                  " / ".join("P%d %s" % (p,fmt(percentile(https_times,p)," ms")) for p in (50,90,99))]
     parts += ["## 外网延迟分位数（全程周期采样和手动复测，各轮成功包均值）",
               " / ".join("P%d %s" % (p, fmt(percentile(samples,p)," ms")) for p in (50,90,99)),
               "## 最近决策与操作", *actions, "## 异常", *(list(failures) or ["未记录异常"])]

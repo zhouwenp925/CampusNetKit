@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import time
 
-from . import DATA, dns_boost, launcher, net_env, probe, proxy_fix, tune_bridge
+from . import DATA, dns_boost, launcher, link_quality, net_env, probe, proxy_fix, tune_bridge
 
 SESSION = DATA / "smart_session.json"
 GAME = DATA / "game_session.json"
@@ -51,7 +51,7 @@ def measure_path(net, count=20):
     ping = _optional(probe.benchmark, {}, net, probe.TARGET, count)
     # Only measure the current resolver here. Rank candidates outside this window.
     dns = _optional(dns_boost.rank, [], dict(dns=primary, dhcp=[]), primary) if primary else []
-    return dict(ping=ping, dns=dns, https=_optional(probe.https_check, None))
+    return dict(ping=ping,dns=dns,**_optional(probe.https_sample,{"https":None}))
 
 
 def same_path(a,b):
@@ -81,7 +81,10 @@ def inspect_network_brief(progress=None, *, full=False, dns_enabled=True):
     measured = measure_path(net, 20 if full else 4)
     proxy = _optional(proxy_fix.inspect_proxy, "UNKNOWN", server)
     # Keep the measured primary value. Only probe alternative servers afterwards.
-    if full and dns_enabled and net["medium"] != "Hotspot/Other":
+    primary = next(iter(measured["dns"]), {})
+    slow = (primary.get("received") != len(dns_boost.DOMAINS) or
+            primary.get("median_ms") is None or primary["median_ms"] > 60)
+    if full and dns_enabled and slow and link_quality.usable_for_dns(probe.path_metrics(measured["ping"], net)):
         candidates = [x for x in dict.fromkeys(net["dns"][1:]+net["dhcp"]+list(dns_boost.CANDIDATES))
                       if x not in net["dns"][:1]]
         if candidates:
@@ -117,9 +120,12 @@ def decide(info, dns_enabled=True):
     net = info["net"]
     _, preset = _classify(net, info.get("wireless", {}))
     server = info.get("server")
+    path = probe.path_metrics(info.get("ping",{}),net)
+    if link_quality.shared_slowdown(path):
+        server = None
     return dict(guid=net["guid"], profile=net["profile"], gateway=net["gateway"], preset=preset,
                 expected=server if info["proxy"] == "DEAD" and proxy_fix.local(server) else None,
-                servers=dns_choice(info) if dns_enabled else [], previousDns=net["dns"])
+                servers=dns_choice(info) if dns_enabled and link_quality.usable_for_dns(path) else [], previousDns=net["dns"])
 
 
 def measurements(ping):
@@ -143,6 +149,9 @@ def comparison(before, after):
 
 def congestion(info):
     ping = info.get("ping", {})
+    path = probe.path_metrics(ping,info["net"])
+    if link_quality.shared_slowdown(path):
+        return link_quality.advice(path)
     if (ping.get(probe.TARGET, {}).get("loss_pct") or 0) < 10:
         return ""
     if info.get("https") and ping.get(probe.SECONDARY, {}).get("loss_pct") == 0:

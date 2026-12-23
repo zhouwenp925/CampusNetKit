@@ -42,21 +42,23 @@ def summarize(rows, profile=""):
             "visible": sorted(aps.values(), key=lambda x: -x["dbm"])}
 
 
-def _connected_ssid(api, handle, guid):
-    """Read the dot11Ssid of the current connection, even if Windows renamed its profile."""
+def _association(api, handle, guid):
+    """Read the current association without asking Windows to scan nearby channels."""
     class ConnectionPrefix(c.Structure):
         _fields_ = [("state", c.c_uint32), ("mode", c.c_uint32), ("profile", c.c_wchar * 256),
-                    ("length", c.c_uint32), ("ssid", c.c_ubyte * 32)]
+                    ("length", c.c_uint32), ("ssid", c.c_ubyte * 32),
+                    ("bss_type", c.c_uint32), ("mac", c.c_ubyte * 6)]
     size, ptr = c.c_uint32(), c.c_void_p()
     # wlan_intf_opcode_current_connection = 7
     if api.WlanQueryInterface(handle, guid, 7, None, c.byref(size), c.byref(ptr), None):
-        return ""
+        return "", None
     try:
         if ptr.value and size.value >= c.sizeof(ConnectionPrefix):
             conn = ConnectionPrefix.from_address(ptr.value)
             if conn.state == 1 and 0 < conn.length <= 32:
-                return bytes(conn.ssid[:conn.length]).decode("utf-8", "replace")
-        return ""
+                mac = bytes(conn.mac)
+                return bytes(conn.ssid[:conn.length]).decode("utf-8","replace"), mac if any(mac) else None
+        return "", None
     finally:
         api.WlanFreeMemory(ptr)
 
@@ -87,7 +89,7 @@ def scan(net):
             ids = [x for x in ids if x == uuid.UUID(net["guid"]).bytes_le]
         if not ids:
             return {"message": "未发现匹配的无线接口"}
-        ssid = _connected_ssid(api, handle, ids[0]) if net.get("medium") == "Wi-Fi" else ""
+        ssid = _association(api, handle, ids[0])[0] if net.get("medium") == "Wi-Fi" else ""
         for guid in ids:
             check(api.WlanScan(handle, guid, None, None, None))
         time.sleep(3)
@@ -100,6 +102,7 @@ def scan(net):
                 for entry in (Bss * n).from_address(ptr.value + 8):
                     rows.append(dict(ssid=bytes(entry.ssid[:entry.length]).decode("utf-8", "replace"),
                                      bssid=bytes(entry.mac).hex(":"), dbm=entry.rssi,
+                                     privacy=bool(entry.cap & 0x10), infrastructure=entry.kind==1,
                                      channel=channel(entry.khz // 1000)))
             finally:
                 api.WlanFreeMemory(ptr)

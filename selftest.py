@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from core import ROOT, dns_boost as dns, fetcher, launcher, net_env, portal_guard, smart_boost as smart
-from core import probe, proxy_fix, wifi_scan
+from core import probe, proxy_fix, wifi_scan, wifi_trial, link_quality
 import campus_netkit as cli
 from core import runtime_paths as paths, version, updater
 from core import continuous_boost as cb, telemetry as log
@@ -331,9 +331,20 @@ class Smart(unittest.TestCase):
                         dhcp=["192.168.0.1"], dns=["10.0.0.1"])
         self.local = "127.0.0.1:7890"
         self.info = dict(status="online", url=None, net=self.net, proxy="ALIVE", server=self.local,
-                         ping={probe.TARGET: probe.metrics([70]*20)}, wireless={"current_network":[1,2]},
+                         ping={probe.TARGET: probe.metrics([70]*20),probe.SECONDARY:probe.metrics([26]*20),
+                               self.net["gateway"]:probe.metrics([4]*20)}, wireless={"current_network":[1,2]},
                          dns=[dict(server="10.0.0.1", received=3, median_ms=80),
                               dict(server="223.5.5.5", received=3, median_ms=45)])
+
+    def test_https_duration_and_fallback(self):
+        with patch.object(probe,"tls",side_effect=["failure","ok"]) as tls:
+            result = probe.https_sample()
+            self.assertTrue(result["https"])
+            self.assertEqual(len(result["https_attempts"]),2)
+            self.assertEqual(tls.call_count,2)
+            self.assertIn("重试",cb.verdict({},{},result))
+            self.assertIn("备站",cb.path_summary(result))
+        self.assertIn("较慢",cb.verdict({},{},dict(https=True,https_ms=1501)))
 
     def test_symmetric_measurements_without_active_scan(self):
         with patch.object(net_env,"active",return_value=self.net), \
@@ -341,7 +352,7 @@ class Smart(unittest.TestCase):
                 patch.object(proxy_fix,"current",return_value=None), \
                 patch.object(wifi_scan,"scan",side_effect=AssertionError("active scan")), \
                 patch.object(probe,"measure",return_value=probe.metrics([10]*20)) as ping, \
-                patch.object(probe,"https_check",return_value=True) as secure, \
+                patch.object(probe,"https_sample",return_value=dict(https=True,https_ms=50,https_attempts=[50])) as secure, \
                 patch.object(dns,"rank",side_effect=lambda *args:[]) as rank:
             before = smart.inspect_network_brief(full=True)
             after = smart._retest(before)
@@ -441,7 +452,7 @@ class Smart(unittest.TestCase):
                 patch.object(net_env,"detect",return_value=("online",None)), \
                 patch.object(net_env,"active",return_value=self.net), \
                 patch.object(dns,"rank",return_value=[]), \
-                patch.object(probe,"https_check",return_value=True), \
+                patch.object(probe,"https_sample",return_value=dict(https=True,https_ms=50,https_attempts=[50])), \
                 patch.object(probe,"benchmark",return_value={probe.TARGET:probe.metrics([35]*20)}) as ping:
             report = smart.run_smart_boost(lambda n,msg:steps.append(n))
             self.assertTrue(report["active"])
@@ -598,7 +609,8 @@ class Watch(unittest.TestCase):
         self.session = self.folder/"smart_session.json"
         self.net = dict(index=2,medium="Wi-Fi",guid="wifi",gateway="10.0.0.1",profile="test",
                         hotspot=False,dhcp=["10.0.0.1"],dns=["10.0.0.1"])
-        self.ping = {probe.TARGET:probe.metrics([50]*20),"10.0.0.1":probe.metrics([2]*20)}
+        self.ping = {probe.TARGET:probe.metrics([50]*20),probe.SECONDARY:probe.metrics([25]*20),
+                     "10.0.0.1":probe.metrics([2]*20)}
         self.info = dict(net=self.net,wireless={},label="Wi-Fi",status="online",url=None,proxy="NONE",
                          server=None,ping=self.ping,dns=[dict(server="10.0.0.1",received=3,median_ms=25)])
         def stub(module,key,**kw):
@@ -619,9 +631,8 @@ class Watch(unittest.TestCase):
         self.dns = stub(dns,"query",return_value=20)
         self.rank = stub(dns,"rank",return_value=[])
         self.server = stub(proxy_fix,"current",return_value=None)
-        self.secure = stub(probe,"https_check",return_value=True)
+        self.secure = stub(probe,"https_sample",return_value=dict(https=True,https_ms=50,https_attempts=[50]))
         self.tls = stub(probe,"tls",return_value="ok")
-        self.flush = stub(cb,"flush_cache",return_value=True)
         self.events = []
         self.e = cb.ContinuousBoost(lambda k,v:self.events.append((k,v)),journal=log.Journal(self.folder/"logs"))
         self.e.admin = False
@@ -697,11 +708,8 @@ class Watch(unittest.TestCase):
         self.assertIn("自动保护 0 次",report)
         self.assertIn("旧版",log.protection_text({"count":5}))
 
-    def test_route_missing_and_failed_flush(self):
+    def test_route_missing(self):
         self.e._baseline("开始")
-        self.flush.return_value = False
-        for _ in range(3):
-            self.e._check_dns(None,10)
         self.assertEqual(self.e.count,0)
         self.route.return_value = None
         self.e.tick()
@@ -709,6 +717,67 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.e.status,"offline")
         self.bench.assert_not_called()
         self.write.assert_not_called()
+
+    def test_shared_loss_blocks_repairs_and_resets_streak(self):
+        self.e.admin = True
+        self.e._baseline("开始")
+        self.dns.side_effect = TimeoutError()
+        self.server.return_value = "127.0.0.1:1234"
+        self.tls.side_effect = lambda server=None:"error" if server else "ok"
+        self.e.tick()
+        self.e.tick()
+        self.assertEqual((self.e.bad_dns,self.e.breaker.failures),(2,2))
+        self.bench.return_value = {k:probe.metrics([None,110,None]) for k in self.ping}
+        for _ in range(8):
+            self.e.tick()
+        self.rank.assert_not_called()
+        self.write.assert_not_called()
+        self.assertEqual((self.e.bad_dns,self.e.breaker.failures),(0,0))
+        report = log.build_debug_report(root=self.folder/"logs")
+        self.assertIn("8 轮三个测点均丢包",report)
+        self.assertIn("HTTPS 成功请求耗时",report)
+        self.assertIn("试换",self.e.journal.index["verdict"])
+        self.assertEqual(self.e.count,0)
+
+    def test_passive_roam_only(self):
+        self.radio.return_value = dict(ssid="same",ap=1)
+        self.e._baseline("开始")
+        self.dns.return_value = 160
+        self.e.tick()
+        self.e.tick()
+        self.radio.return_value = dict(ssid="same",ap=2)
+        self.e.tick()
+        self.rank.assert_not_called()
+        self.assertEqual(self.e.bad_dns,1)
+        self.assertEqual(self.inspect.call_count,1)
+        self.write.assert_not_called()
+        self.assertIn("AP2 0/1",log.build_debug_report(root=self.folder/"logs"))
+
+    def test_link_control(self):
+        base = cb.point(self.ping,self.net,180,{},https=True)
+        self.assertTrue(link_quality.usable_for_dns(base))
+        for change in (dict(virtual=True),dict(gw_loss=None),dict(gw_ms=100),dict(other_loss=10),
+                       dict(loss=10),dict(status="offline"),dict(ms=None),dict(other_ms=140)):
+            self.assertFalse(link_quality.usable_for_dns(dict(base,**change)))
+        self.assertFalse(link_quality.shared_slowdown(dict(base,gw_loss=100)))
+        self.assertTrue(link_quality.shared_slowdown(dict(base,gw_ms=80,other_ms=110)))
+        mixed = dict(self.info,ping={k:probe.metrics([None,80,None]) for k in self.ping})
+        mixed["dns"]=[dict(server="10.0.0.1",median_ms=200,received=1),
+                      dict(server="223.5.5.5",median_ms=12,received=3)]
+        self.assertFalse(smart.decide(mixed)["servers"])
+
+    def test_stopped_cannot_claim_improvement(self):
+        self.e.journal.log("session_start","开始",{"network":"A"},network="A")
+        self.e.journal.log("baseline_probe","基准 · 15 ms")
+        self.e.journal.log("post_probe","复测 · 10 ms",{"ping":self.ping})
+        self.e.journal.log("self_heal","已刷新本机缓存",{"protected":True})
+        self.e.journal.log("network","切换",{"network":"B"},network="B")
+        self.e._finish()
+        report=log.build_debug_report(root=self.folder/"logs")
+        self.assertIn("未完成复测",report)
+        self.assertIn("A · 基准 15 ms",report)
+        self.assertIn("1 次 DNS 缓存刷新",report)
+        self.assertNotIn("正在检测",report)
 
     def test_dns_incremental(self):
         self.e.admin = True
@@ -719,15 +788,12 @@ class Watch(unittest.TestCase):
                                   dict(server="10.0.0.1",received=3,median_ms=175)]
         for _ in range(2):
             self.e.tick()
-        self.flush.assert_not_called()
-        self.e.tick()
-        self.flush.assert_called_once()
         self.rank.assert_not_called()
         self.e.tick()
         self.rank.assert_called_once()
         self.write.assert_called_once()
         action,params = self.write.call_args
-        self.assertEqual(self.e.count,2)
+        self.assertEqual(self.e.count,1)
         self.assertEqual(action,("maintain",))
         self.assertTrue(params["dnsOnly"])
         self.assertFalse(params["admin"])
@@ -746,7 +812,7 @@ class Watch(unittest.TestCase):
             self.e.tick()
         self.assertTrue(self.e.pending)
         self.write.assert_not_called()
-        self.flush.assert_called_once()
+        self.assertEqual(self.e.count,0)
 
     def test_proxy_and_portal(self):
         self.e._baseline("开始")
@@ -811,7 +877,7 @@ class Watch(unittest.TestCase):
         self.preview.assert_not_called()
         self.write.assert_not_called()
         self.rank.assert_not_called()
-        self.flush.assert_not_called()
+        self.assertEqual(self.e.count,0)
         self.assertIn("虚拟",self.e.probe_note)
 
     def test_session_conflict_does_not_restore(self):
@@ -846,6 +912,120 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.e.count,0)
         self.assertFalse(any(p["mark"] for p in self.e.stats.series))
 
+
+
+class WiFiTrial(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name)
+        def replace(module,name,**kw):
+            p = patch.object(module,name,**kw)
+            self.addCleanup(p.stop)
+            return p.start()
+        replace(wifi_trial,"SESSION",new=folder/"aptrial_session.json")
+        replace(wifi_trial,"LEASE",new=folder/"continuous.lock")
+        self.net = dict(medium="Wi-Fi",guid="abc",gateway="10.0.0.1",profile="wifi")
+        self.active = replace(net_env,"active",return_value=self.net)
+        self.state = replace(net_env,"detect",return_value=("online",None))
+        self.tls = replace(probe,"https_check",return_value=True)
+        self.a,self.b = "02:03:04:05:06:01","02:03:04:05:06:02"
+        self.current = dict(state=1,profile="name",ssid="school",bssid=self.a)
+        self.wlan = replace(wifi_trial.wifi_pin,"Wlan").return_value.__enter__.return_value
+        self.wlan.current.side_effect = lambda:dict(self.current)
+        self.wlan.connect.side_effect = lambda profile,ssid,bssid:self.current.update(bssid=bssid)
+        self.wlan.wait.side_effect = lambda *a,**kw:dict(self.current)
+        source = dict(bssid=self.a,channel="5G/44",dbm=-60,infrastructure=True,privacy=True)
+        self.target = dict(source,bssid=self.b,channel="5G/36")
+        self.scan = replace(wifi_trial.wifi_pin,"candidates",return_value=("school",[source,self.target]))
+        self.measures = replace(probe,"benchmark")
+        self.saved = None
+        def backup(action,op,**kw):
+            self.assertEqual(action,"aptrial")
+            if op=="save":
+                self.assertIsNone(self.saved)
+                self.wlan.connect.assert_not_called()
+                self.saved=dict(snapshot="id",origin=kw["origin"],guid=kw["guid"])
+            if op=="clear":
+                self.assertEqual(kw["snapshot"],"id")
+                self.saved=None
+            return self.saved or {}
+        self.call = replace(wifi_trial.tune_bridge,"call",side_effect=backup)
+        self.bad = {h:probe.metrics([140]*16+[None]*4) for h in (self.net["gateway"],probe.TARGET,probe.SECONDARY)}
+        self.good = {h:probe.metrics([10]*20) for h in self.bad}
+
+    def test_try_and_restore(self):
+        self.measures.side_effect=[self.bad,self.good]
+        plan=wifi_trial.prepare()
+        self.assertIn(self.b,wifi_trial.prompt(plan))
+        self.wlan.connect.assert_not_called()
+        self.assertIn("暂留",wifi_trial.run(plan))
+        self.assertEqual(self.current["bssid"],self.b)
+        self.assertIsNotNone(self.saved)
+        self.assertIn("已核对",wifi_trial.restore())
+        self.assertEqual(self.current["bssid"],self.a)
+        self.assertIsNone(self.saved)
+        self.assertIn("没有",wifi_trial.restore())
+        self.assertEqual(self.wlan.connect.call_count,2)
+
+    def test_no_gain_and_probe_error_return(self):
+        self.measures.side_effect=[self.bad,self.bad]
+        self.assertIn("已确认回到",wifi_trial.run(wifi_trial.prepare()))
+        self.assertEqual(self.current["bssid"],self.a)
+        self.assertIsNone(self.saved)
+        self.wlan.connect.reset_mock()
+        self.measures.side_effect=[self.bad,OSError("timeout")]
+        self.assertIn("已确认回到",wifi_trial.run(wifi_trial.prepare()))
+        self.assertIsNone(self.saved)
+
+    def test_healthy_or_untrusted_skip(self):
+        self.measures.return_value=self.good
+        self.assertIn("未切换",wifi_trial.run(wifi_trial.prepare()))
+        self.target["privacy"]=False
+        with self.assertRaises(wifi_trial.TrialError):
+            wifi_trial.prepare()
+        self.net["medium"]="Hotspot/Other"
+        with self.assertRaises(wifi_trial.TrialError):
+            wifi_trial.prepare()
+        self.wlan.connect.assert_not_called()
+        self.call.assert_not_called()
+
+    def test_driver_declines_no_second_reconnect(self):
+        self.measures.return_value=self.bad
+        self.wlan.connect.side_effect=OSError("driver rejected")
+        self.assertIn("已确认回到",wifi_trial.run(wifi_trial.prepare()))
+        self.wlan.connect.assert_called_once()
+        self.assertIsNone(self.saved)
+
+    def test_bad_snapshot_or_path_change(self):
+        self.measures.return_value=self.bad
+        plan=wifi_trial.prepare()
+        self.current["ssid"]="elsewhere"
+        with self.assertRaises(wifi_trial.TrialError):
+            wifi_trial.run(plan)
+        self.current["ssid"]="school"
+        self.call.side_effect=OSError("disk failure")
+        with self.assertRaises(OSError):
+            wifi_trial.run(plan)
+        self.wlan.connect.assert_not_called()
+
+    def test_portal_and_failed_rollback(self):
+        self.measures.return_value=self.bad
+        self.state.side_effect=[("online",None),("portal",None)]
+        self.wlan.wait.side_effect=[dict(self.current,bssid=self.b),None]
+        with self.assertRaisesRegex(wifi_trial.TrialError,"保留"):
+            wifi_trial.run(wifi_trial.prepare())
+        self.assertIsNotNone(self.saved)
+        self.current["ssid"]="changed"
+        with self.assertRaisesRegex(wifi_trial.TrialError,"未强制"):
+            wifi_trial.restore()
+        self.assertIsNotNone(self.saved)
+
+    def test_ignore_spurious_gain(self):
+        p = probe.path_metrics(self.bad,self.net)
+        self.assertFalse(wifi_trial.improved(p,dict(p,gw_ms=3)))
+        self.assertFalse(wifi_trial.improved(p,dict(p,gw_ms=3,ms=20,other_loss=40)))
+        self.assertTrue(wifi_trial.improved(p,dict(p,gw_ms=3,ms=20)))
 
 
 class ReleaseSafety(unittest.TestCase):
